@@ -261,6 +261,12 @@ jobs:
           @interface AVAudioSession (NFSCompat)
           - (BOOL)setCategory:(NSString *)category mode:(NSString *)mode options:(AVAudioSessionCategoryOptions)options error:(NSError **)outError;
           @end
+          // iOS 11 UIKit calls that SDL only makes behind @available(iOS 11) - never reached on iOS 7
+          #import <UIKit/UIKit.h>
+          @interface UIViewController (NFSCompat11)
+          - (void)setNeedsUpdateOfHomeIndicatorAutoHidden;
+          - (void)setNeedsUpdateOfScreenEdgesDeferringSystemGestures;
+          @end
           #endif
           AVH
           printf '#include <Availability.h>\n' > compat/AvailabilityVersions.h

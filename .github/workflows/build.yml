@@ -9,6 +9,16 @@ name: NFS2 SE -> iOS 7 (armv7) IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      opt:
+        description: "Optimization level for the game code (0 = easiest to debug, 2 = fast)"
+        default: "2"
+        type: choice
+        options: ["0", "1", "2", "3"]
+      trace:
+        description: "Record the last 8192 game function calls and dump them on a crash"
+        default: true
+        type: boolean
   push:
     paths: [".github/workflows/build.yml"]
 
@@ -150,10 +160,26 @@ jobs:
             ('glBindFramebuffer(GL_FRAMEBUFFER, 0);', 'glBindFramebuffer(GL_FRAMEBUFFER, DEFAULT_FB);'),
           ])
           patch("Wrapper.c", [
+            ('#include <SDL2/SDL.h>',
+             '#include <SDL2/SDL.h>\n#ifdef IOS_BUILD\n#include <signal.h>\nextern void (*iosSignal(int, void (*)(int)))(int);\n#define signal(s, h) iosSignal(s, h)\n#endif'),
+          ])
+          patch("Wrapper.c", [
             ('int main(int argc, char *argv[])\n{\n\tvoid nfs2seEntrypoint();',
              'int main(int argc, char *argv[])\n{\n#ifdef IOS_BUILD\n\t{\n\t\textern void iosLogInit(void);\n\t\tiosLogInit();\n\t}\n#endif\n\tvoid nfs2seEntrypoint();'),
             ('fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n\t\tfflush(stderr);',
              'fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n#ifdef IOS_BUILD\n\t\t{\n\t\t\textern void iosLogBacktrace(int sig);\n\t\t\tiosLogBacktrace(sig);\n\t\t}\n#endif\n\t\tfflush(stderr);'),
+          ])
+          patch("Kernel32.c", [
+            ('\tfree(tmpFileName);\n\n\treturn file ? file : (File *)-1;',
+             '#ifdef IOS_BUILD\n\tfprintf(stderr, "[io] CreateFileA \\"%s\\" -> \\"%s\\" access=0x%x flags=0x%x -> %s (fd=%d errno=%d)\\n", fileName, tmpFileName, desiredAccess, flagsAndAttributes, file ? "OK" : "FAIL", fd, errno);\n#endif\n\tfree(tmpFileName);\n\n\treturn file ? file : (File *)-1;'),
+            ('{\n\tstruct stat stat;\n\tif (!fstat(file->fd, &stat))\n\t\treturn stat.st_size;\n\treturn -1;\n}\nREALIGN STDCALL FileMapping *CreateFileMappingA_wrap',
+             '{\n\tstruct stat stat;\n\tif (!file || (intptr_t)file == -1)\n\t{\n\t\tfprintf(stderr, "[io] GetFileSize on INVALID handle %p\\n", (void *)file);\n\t\treturn -1;\n\t}\n\tif (!fstat(file->fd, &stat))\n\t\treturn stat.st_size;\n\treturn -1;\n}\nREALIGN STDCALL FileMapping *CreateFileMappingA_wrap'),
+            ('{\n\treturn lseek(file->fd, distanceToMove, moveMethod);\n}',
+             '{\n\tif (!file || (intptr_t)file == -1)\n\t{\n\t\tfprintf(stderr, "[io] SetFilePointer on INVALID handle %p\\n", (void *)file);\n\t\treturn -1;\n\t}\n\treturn lseek(file->fd, distanceToMove, moveMethod);\n}'),
+            ('OVERLAPPED *overlapped)\n{\n\tif (file->async)\n\t{\n\t\tif (overlapped && overlapped->hEvent)\n\t\t{\n\t\t\tSDL_LockMutex(file->mutex);',
+             'OVERLAPPED *overlapped)\n{\n\tif (!file || (intptr_t)file == -1)\n\t{\n\t\tfprintf(stderr, "[io] ReadFile on INVALID handle %p\\n", (void *)file);\n\t\tif (numberOfBytesRead)\n\t\t\t*numberOfBytesRead = 0;\n\t\treturn false;\n\t}\n\tif (file->async)\n\t{\n\t\tif (overlapped && overlapped->hEvent)\n\t\t{\n\t\t\tSDL_LockMutex(file->mutex);'),
+            ('\tif (!handle)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)',
+             '\tif (!handle || (intptr_t)handle == -1)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)'),
           ])
           print("patches applied")
           PY
@@ -172,12 +198,112 @@ jobs:
           #include <time.h>
           #include <sys/stat.h>
           #include <sys/utsname.h>
+          #include <sys/ucontext.h>
+          #include <mach-o/dyld.h>
+          #include <stdint.h>
+          #include <pthread.h>
+          #include <dlfcn.h>
 
           // ---- logging: Documents/nfs2se_data/nfs2se_log.txt (previous run -> nfs2se_log_prev.txt)
+          extern void *main_game_thread;   // Game object of the main game thread (NFS2SE.cpp)
+          #ifndef NFS_BUILD_OPT
+          #define NFS_BUILD_OPT -1
+          #endif
+          #ifndef NFS_BUILD_TRACE
+          #define NFS_BUILD_TRACE 0
+          #endif
+          // ---- call trace: filled by -finstrument-functions-after-inlining code (the translated game)
+          #define TR_N 8192
+          typedef struct { void *fn; uint32_t esp, eax, depth; } TrEnt;
+          static TrEnt g_tr[TR_N];
+          static volatile uint32_t g_trPos;
+          static int g_depth;
+          __attribute__((no_instrument_function)) void __cyg_profile_func_enter(void *fn, void *cs) {
+            if (!pthread_main_np()) return;
+            const uint32_t *w = (const uint32_t *)main_game_thread;
+            TrEnt *e = &g_tr[g_trPos++ & (TR_N - 1)];
+            e->fn = fn; e->esp = w ? w[5] : 0; e->eax = w ? w[1] : 0; e->depth = (uint32_t)g_depth++;
+          }
+          __attribute__((no_instrument_function)) void __cyg_profile_func_exit(void *fn, void *cs) {
+            if (!pthread_main_np()) return;
+            if (g_depth > 0) --g_depth;
+          }
+          static void dumpTrace(int count) {
+            if (!g_trPos) { fprintf(stderr, "(call trace is empty: build without trace=true)\n"); return; }
+            uint32_t end = g_trPos, n = end < (uint32_t)count ? end : (uint32_t)count;
+            fprintf(stderr, "\n--- last %u game calls (oldest first; d=call depth, esp/eax = emulated regs at ENTRY) ---\n", n);
+            for (uint32_t k = end - n; k < end; ++k) {
+              TrEnt *e = &g_tr[k & (TR_N - 1)];
+              Dl_info di; const char *nm = "?";
+              if (dladdr(e->fn, &di) && di.dli_sname) nm = di.dli_sname;
+              fprintf(stderr, "%6u d=%-3u esp=%08x eax=%08x %s\n", k, e->depth, e->esp, e->eax, nm);
+            }
+          }
+          static void (*g_handlers[32])(int);
+          static siginfo_t g_si;
+          static int g_have_si;
+          static void *g_uc;
+          static void sigTrampoline(int sig, siginfo_t *si, void *uc) {
+            g_si = *si; g_have_si = 1; g_uc = uc;
+            if (sig > 0 && sig < 32 && g_handlers[sig]) g_handlers[sig](sig);
+          }
+          // used by Wrapper.c instead of signal(): same behaviour, but we get siginfo + registers
+          void (*iosSignal(int sig, void (*h)(int)))(int) {
+            if (h == SIG_DFL || h == SIG_IGN || sig <= 0 || sig >= 32) return signal(sig, h);
+            g_handlers[sig] = h;
+            struct sigaction sa; memset(&sa, 0, sizeof sa);
+            sa.sa_sigaction = sigTrampoline; sa.sa_flags = SA_SIGINFO;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, NULL);
+            return NULL;
+          }
           void iosLogBacktrace(int sig) {
             void *bt[64];
             int n = backtrace(bt, 64);
-            fprintf(stderr, "\n*** signal %d, backtrace (%d frames) ***\n", sig, n);
+            long slide = (long)_dyld_get_image_vmaddr_slide(0);
+            fprintf(stderr, "\n*** signal %d, backtrace (%d frames), image slide 0x%lx ***\n", sig, n, slide);
+            if (g_have_si) {
+              fprintf(stderr, "si_code=%d fault_addr=%p\n", g_si.si_code, g_si.si_addr);
+              ucontext_t *u = (ucontext_t *)g_uc;
+              if (u && u->uc_mcontext) {
+                __typeof__(u->uc_mcontext->__ss) *ss = &u->uc_mcontext->__ss;
+                fprintf(stderr, "pc=%08x (file %08lx) lr=%08x (file %08lx) sp=%08x cpsr=%08x\n",
+                        ss->__pc, (unsigned long)ss->__pc - slide, ss->__lr, (unsigned long)ss->__lr - slide, ss->__sp, ss->__cpsr);
+                for (int i = 0; i < 13; ++i) fprintf(stderr, "r%d=%08x%s", i, ss->__r[i], (i % 4 == 3) ? "\n" : " ");
+                fprintf(stderr, "\n");
+                const uint8_t *p = (const uint8_t *)(ss->__pc & ~1u);
+                fprintf(stderr, "code @pc-8: ");
+                for (int i = -8; i < 12; ++i) fprintf(stderr, "%02x ", p[i]);
+                fprintf(stderr, "\n");
+              }
+            }
+            if (main_game_thread) {
+              const uint32_t *w = (const uint32_t *)main_game_thread;
+              fprintf(stderr, "game object %p: ", main_game_thread);
+              for (int i = 0; i < 12; ++i) fprintf(stderr, "%08x ", w[i]);
+              fprintf(stderr, "\n  (assumed layout: stack eax ebx ecx edx esp ebp esi edi)\n");
+              fprintf(stderr, "  emulated stack: base=%08x esp=%08x used=%d of 1048576\n",
+                      w[0], w[5], (int)(w[0] + 0x100000u - w[5]));
+              uint32_t base = w[0], esp = w[5];
+              int ok = esp >= base && esp <= base + 0x100000u;
+              fprintf(stderr, "  layout check: %s\n", ok ? "esp is inside the stack (layout assumption OK)"
+                                                          : "esp is OUTSIDE the stack -> esp corrupted or layout assumption wrong");
+              if (g_have_si) {
+                uint32_t fa = (uint32_t)(uintptr_t)g_si.si_addr;
+                if (fa < 0x1000) fprintf(stderr, "  fault address is NULL-ish (%08x)\n", fa);
+                else if (fa >= base && fa < base + 0x100000u) fprintf(stderr, "  fault address is INSIDE the emulated stack (+%u)\n", fa - base);
+                else if (fa < base) fprintf(stderr, "  fault address is %u bytes BELOW the emulated stack (overflow?)\n", base - fa);
+                else if (fa >= base + 0x100000u) fprintf(stderr, "  fault address is %u bytes ABOVE the emulated stack\n", fa - (base + 0x100000u));
+                if (fa == 0xffffffffu || (fa >= 0xfffffff0u)) fprintf(stderr, "  fault address looks like INVALID_HANDLE_VALUE (-1) + offset\n");
+              }
+              if (ok) {
+                fprintf(stderr, "  top of emulated stack:");
+                for (int i = 0; i < 24 && esp + 4u * (i + 1) <= base + 0x100000u; ++i)
+                  fprintf(stderr, "%s%08x", (i % 8 == 0) ? "\n    " : " ", *(const uint32_t *)(uintptr_t)(esp + 4u * i));
+                fprintf(stderr, "\n");
+              }
+            }
+            dumpTrace(150);
             fflush(stderr);
             backtrace_symbols_fd(bt, n, fileno(stderr));
             fsync(fileno(stderr));
@@ -221,13 +347,14 @@ jobs:
                     [[[UIDevice currentDevice] systemVersion] UTF8String], __DATE__, __TIME__);
             SDL_version v; SDL_GetVersion(&v);
             fprintf(stderr, "SDL %d.%d.%d\n", v.major, v.minor, v.patch);
+            fprintf(stderr, "build config: game code -O%d, call trace %s\n", NFS_BUILD_OPT, NFS_BUILD_TRACE ? "ON" : "off");
             fprintf(stderr, "data dir: %s\n", dir);
             const char *need[] = {"fedata", "gamedata", "install.win", "text.eng", "text.fre", "text.ger",
                                   "text.ita", "text.spa", "text.swe", "nfs2se.conf.template", "nfs2se.conf"};
             for (size_t i = 0; i < sizeof(need)/sizeof(need[0]); ++i) logPath(dir, need[i]);
             NSSetUncaughtExceptionHandler(&uncaughtHandler);
             int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
-            for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) signal(sigs[i], crashHandler);
+            for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) iosSignal(sigs[i], crashHandler);
             SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
             SDL_LogSetOutputFunction(sdlLogOut, NULL);
             fprintf(stderr, "log init ok\n");
@@ -379,6 +506,10 @@ jobs:
         run: |
           set -e
           OUT=$GITHUB_WORKSPACE/obj; mkdir -p $OUT
+          OPT="${{ inputs.opt || '2' }}"
+          TRACE="${{ (github.event_name != 'workflow_dispatch' || inputs.trace) && '1' || '0' }}"
+          TRACEFLAGS=""; [ "$TRACE" = "1" ] && TRACEFLAGS="-finstrument-functions-after-inlining -fno-omit-frame-pointer"
+          echo "game code: -O$OPT, trace=$TRACE"
           # safety net from the BStone workflow: no strd/ldrd/ldm on possibly unaligned addresses
           echo 'typedef struct{short a;int b;int c;}F; void st(char*p,short a,int b,int c){F f={a,b,c};*(F*)p=f;}' > /tmp/probe.c
           MA=""
@@ -386,9 +517,9 @@ jobs:
             MA="-mllvm -arm-assume-misaligned-load-store"
           fi
           echo "misaligned flag: '$MA'"
-          T="-target armv7-apple-ios$IOS_MIN -isysroot $SDK -O2 -DNDEBUG -fno-modules -fno-strict-aliasing $MA -Wno-error -w -I$GITHUB_WORKSPACE/sdl-out/include -I$GITHUB_WORKSPACE/compat"
+          T="-target armv7-apple-ios$IOS_MIN -isysroot $SDK -O$OPT -DNDEBUG -fno-modules -fno-strict-aliasing $MA -Wno-error -w -I$GITHUB_WORKSPACE/sdl-out/include -I$GITHUB_WORKSPACE/compat"
           echo "== C++ (translated game)"
-          clang++ $T -std=gnu++14 -stdlib=libc++ $CXXINC -fno-cxx-modules -fno-rtti -fno-exceptions -Wno-c++11-narrowing -Wno-narrowing \
+          clang++ $T -std=gnu++14 -stdlib=libc++ $CXXINC -fno-cxx-modules -fno-rtti -fno-exceptions -Wno-c++11-narrowing -Wno-narrowing $TRACEFLAGS \
             -include $GITHUB_WORKSPACE/compat/ios_compat.h -c Cpp/NFS2SE.cpp -o $OUT/NFS2SE.o
           for f in DInput EAcsnd FetchTrackRecords Glide2x Kernel32 Timer User32 WinMM Wrapper Wsock32; do
             echo "== C $f"
@@ -398,7 +529,7 @@ jobs:
               -c $f.c -o $OUT/$f.o
           done
           echo "== ObjC overlay"
-          clang $T -std=gnu99 -fobjc-arc -DIOS_BUILD -include $GITHUB_WORKSPACE/compat/av_compat.h -x objective-c -c IOSOverlay.m -o $OUT/IOSOverlay.o
+          clang $T -std=gnu99 -fobjc-arc -DIOS_BUILD -DNFS_BUILD_OPT=$OPT -DNFS_BUILD_TRACE=$TRACE -include $GITHUB_WORKSPACE/compat/av_compat.h -x objective-c -c IOSOverlay.m -o $OUT/IOSOverlay.o
           echo "== link"
           clang++ -target armv7-apple-ios$IOS_MIN -isysroot $SDK -stdlib=libc++ \
             -o $OUT/nfs2se $OUT/*.o $GITHUB_WORKSPACE/sdl-out/lib/libSDL2main.a $GITHUB_WORKSPACE/sdl-out/lib/libSDL2.a \
@@ -406,6 +537,14 @@ jobs:
             -framework CoreGraphics -framework AudioToolbox -framework CoreAudio -framework AVFoundation \
             -framework CoreMotion -framework GameController -framework CoreFoundation \
             -framework ImageIO -framework MobileCoreServices -lm -liconv
+          set +e
+          echo "== disassembly of crash site (sub_485364, sub_48637C)"
+          B="$THEOS/toolchain/linux/iphone/bin"
+          if command -v llvm-objdump >/dev/null; then OD=llvm-objdump; elif [ -x "$B/llvm-objdump" ]; then OD="$B/llvm-objdump"; else OD=""; fi
+          echo "objdump tool: $OD"
+          [ -n "$OD" ] && $OD -d --no-show-raw-insn --disassemble-symbols=__ZN4Game11_sub_485364Ev,__ZN4Game11_sub_48637CEv $OUT/nfs2se 2>&1 | head -200
+          echo "== symbols near"; nm $OUT/nfs2se 2>/dev/null | grep -E "sub_485364|sub_48637C|sub_4760F0" | head
+          set -e
 
       - name: Package IPA
         run: |

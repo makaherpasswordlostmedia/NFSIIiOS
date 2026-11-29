@@ -259,9 +259,9 @@ jobs:
           '''
           patch("Wrapper.c", [
             ('char *convertFilePath(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;',
-             CI_HELPER + '#ifdef IOS_BUILD\nstatic\n#endif\nchar *'
-             '#ifdef IOS_BUILD\nconvertFilePathRaw\n#else\nconvertFilePath\n#endif\n'
-             '(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;'),
+             CI_HELPER + '#ifdef IOS_BUILD\n#define CFP_NAME convertFilePathRaw\n#define CFP_STATIC static\n'
+             '#else\n#define CFP_NAME convertFilePath\n#define CFP_STATIC\n#endif\n'
+             'CFP_STATIC char *CFP_NAME(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;'),
           ])
           # Crash fix: sound bank loader (sub_4760F0 -> sub_485364 -> sub_48637C) dereferences the
           # buffer returned by the file loader without a NULL check. If fesfx.bnk (or any .bnk) is

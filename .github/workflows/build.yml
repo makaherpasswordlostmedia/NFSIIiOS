@@ -317,7 +317,10 @@ jobs:
             -include $GITHUB_WORKSPACE/compat/ios_compat.h -c Cpp/NFS2SE.cpp -o $OUT/NFS2SE.o
           for f in DInput EAcsnd FetchTrackRecords Glide2x Kernel32 Timer User32 WinMM Wrapper Wsock32; do
             echo "== C $f"
-            clang $T -std=gnu89 -DGLES2 -DNFS_CPP -DIOS_BUILD -c $f.c -o $OUT/$f.o
+            clang $T -std=gnu11 -DGLES2 -DNFS_CPP -DIOS_BUILD \
+              -Wno-incompatible-function-pointer-types -Wno-incompatible-pointer-types -Wno-int-conversion \
+              -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast \
+              -c $f.c -o $OUT/$f.o
           done
           echo "== ObjC overlay"
           clang $T -std=gnu99 -fobjc-arc -DIOS_BUILD -include $GITHUB_WORKSPACE/compat/av_compat.h -x objective-c -c IOSOverlay.m -o $OUT/IOSOverlay.o

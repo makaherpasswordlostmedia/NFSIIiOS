@@ -310,6 +310,32 @@ jobs:
             ('\t//TODO Remove this\n\tfree(g_lfb);\n',
              '#ifdef IOS_BUILD\n\tif (g_lfb && ++g_dbgLfbUnlocks <= 25)\n\t{\n\t\tunsigned i, nz = 0;\n\t\tfor (i = 0; i < 640 * 480 * 2; ++i)\n\t\t\tnz += g_lfb[i] != 0;\n\t\tfprintf(stderr, "[gl] grLfbUnlock #%u: game wrote %u non-zero bytes of %u into the LFB -> %s\\n", g_dbgLfbUnlocks, nz, 640u * 480u * 2u,\n\t\t\tnz ? "DISCARDED (this would be the missing picture)" : "nothing written");\n\t}\n#endif\n\t//TODO Remove this\n\tfree(g_lfb);\n'),
           ])
+          # ---- extra diagnostics: GL error source, game heap size, big file maps
+          patch("Glide2x/OpenGL2.c", [
+            ('static inline void drawTriangles()\n{\n\tif (g_trianglesCount == 0)\n\t\treturn;\n',
+             'static inline void drawTriangles()\n{\n\tif (g_trianglesCount == 0)\n\t\treturn;\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("state set-up before glDrawArrays");\n#endif\n'),
+            ('\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n\tg_trianglesCount = 0;',
+             '\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("glDrawArrays(GL_TRIANGLES)");\n#endif\n\tg_trianglesCount = 0;'),
+            ('static void uploadTexture(TextureInfo *ti)\n{\n\tBOOL newTexture = (ti->id == 0);\n',
+             'static void uploadTexture(TextureInfo *ti)\n{\n\tBOOL newTexture = (ti->id == 0);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("before uploadTexture");\n#endif\n'),
+            ('\t\tcase GR_TEXFMT_ARGB_4444:\n\t\t\tglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ti->size, ti->size, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, ti->data);\n\t\t\tbreak;\n\t}\n}',
+             '\t\tcase GR_TEXFMT_ARGB_4444:\n\t\t\tglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ti->size, ti->size, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, ti->data);\n\t\t\tbreak;\n\t}\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t{\n\t\tGLenum e = glGetError();\n\t\tif (e)\n\t\t\tfprintf(stderr, "[gl] GL ERROR 0x%x in uploadTexture: fmt=%d size=%u newTexture=%d\\n", e, (int)ti->fmt, (unsigned)ti->size, (int)newTexture);\n\t}\n#endif\n}'),
+          ])
+          patch("Wrapper.c", [
+            ('REALIGN void *calloc_wrap(size_t num, size_t size)\n{\n\treturn calloc(num, size);\n}\nREALIGN void *malloc_wrap(size_t num)\n{\n\treturn malloc(num);\n}\nREALIGN void free_wrap(void *ptr)\n{\n\tfree(ptr);\n}',
+             '#ifdef IOS_BUILD\n#include <malloc/malloc.h>\nunsigned long g_iosGameHeapBytes, g_iosGameHeapPeak;\nstatic void memNote(const char *what, void *p, size_t req)\n{\n\tif (!p)\n\t{\n\t\tfprintf(stderr, "[mem] %s(%lu) RETURNED NULL - out of memory!\\n", what, (unsigned long)req);\n\t\treturn;\n\t}\n\tsize_t sz = malloc_size(p);\n\tunsigned long tot = __sync_add_and_fetch(&g_iosGameHeapBytes, sz);\n\tif (tot > g_iosGameHeapPeak)\n\t\tg_iosGameHeapPeak = tot;\n\tif (sz >= (1u << 20))\n\t\tfprintf(stderr, "[mem] game %s %lu KB -> game heap now %lu MB\\n", what, (unsigned long)(sz >> 10), tot >> 20);\n}\n#endif\nREALIGN void *calloc_wrap(size_t num, size_t size)\n{\n#ifdef IOS_BUILD\n\tvoid *p = calloc(num, size);\n\tmemNote("calloc", p, num * size);\n\treturn p;\n#else\n\treturn calloc(num, size);\n#endif\n}\nREALIGN void *malloc_wrap(size_t num)\n{\n#ifdef IOS_BUILD\n\tvoid *p = malloc(num);\n\tmemNote("malloc", p, num);\n\treturn p;\n#else\n\treturn malloc(num);\n#endif\n}\nREALIGN void free_wrap(void *ptr)\n{\n#ifdef IOS_BUILD\n\tif (ptr)\n\t\t__sync_sub_and_fetch(&g_iosGameHeapBytes, malloc_size(ptr));\n#endif\n\tfree(ptr);\n}'),
+          ])
+          patch("Kernel32.c", [
+            ('\t\tfileMap = malloc(size + 4);\n\t\tread(fMapping->fd, fileMap, size);',
+             '\t\tfileMap = malloc(size + 4);\n#ifdef IOS_BUILD\n\t\tfprintf(stderr, "[mem] MapViewOfFile: reading WHOLE file into RAM: %u KB (%s)\\n", (unsigned)(size >> 10), fileMap ? "ok" : "malloc FAILED");\n#endif\n\t\tread(fMapping->fd, fileMap, size);'),
+          ])
+          # ---- calibration bars + presentation checks
+          patch("Glide2x/OpenGL2.c", [
+            ('static BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;',
+             '#ifdef IOS_BUILD\nstatic void dumpScreenBmp(const char *name, int w, int h)\n{\n\tsize_t rowIn = (size_t)w * 4, rowOut = ((size_t)w * 3 + 3) & ~(size_t)3, x, y;\n\tuint8_t *in = (uint8_t *)malloc(rowIn * h), *out;\n\tFILE *f;\n\tif (!in)\n\t\treturn;\n\tglReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, in);\n\tf = fopen(name, "wb");\n\tif (f)\n\t{\n\t\tuint8_t hdr[54] = {\'B\', \'M\'};\n\t\tuint32_t fsz = (uint32_t)(54 + rowOut * h), off = 54, bih = 40, isz = (uint32_t)(rowOut * h);\n\t\tint32_t ww = w, hh = h;\n\t\tmemcpy(hdr + 2, &fsz, 4);\n\t\tmemcpy(hdr + 10, &off, 4);\n\t\tmemcpy(hdr + 14, &bih, 4);\n\t\tmemcpy(hdr + 18, &ww, 4);\n\t\tmemcpy(hdr + 22, &hh, 4);\n\t\thdr[26] = 1;\n\t\thdr[28] = 24;\n\t\tmemcpy(hdr + 34, &isz, 4);\n\t\tfwrite(hdr, 1, 54, f);\n\t\tout = (uint8_t *)calloc(1, rowOut);\n\t\tfor (y = 0; y < (size_t)h; ++y)\n\t\t{\n\t\t\tconst uint8_t *src = in + rowIn * y;\n\t\t\tfor (x = 0; x < (size_t)w; ++x)\n\t\t\t{\n\t\t\t\tout[x * 3] = src[x * 4 + 2];\n\t\t\t\tout[x * 3 + 1] = src[x * 4 + 1];\n\t\t\t\tout[x * 3 + 2] = src[x * 4];\n\t\t\t}\n\t\t\tfwrite(out, 1, rowOut, f);\n\t\t}\n\t\tfree(out);\n\t\tfclose(f);\n\t\tfprintf(stderr, "[gl] saved screenshot of the screen buffer: %s (%dx%d) in the game data folder\\n", name, w, h);\n\t}\n\tfree(in);\n\tglDbg("dumpScreenBmp");\n}\n#endif\nstatic BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;'),
+            ('\tSDL_GL_SwapWindow(sdlWin);',
+             '#ifdef IOS_BUILD\n\tif (g_dbgSwaps == 12 || g_dbgSwaps == 36 || g_dbgSwaps == 80)\n\t{\n\t\tchar bmpName[64];\n\t\tsnprintf(bmpName, sizeof bmpName, "nfs2se_screen_%u.bmp", g_dbgSwaps);\n\t\tdumpScreenBmp(bmpName, (int)winWidth, (int)winHeight);\n\t}\n#endif\n#ifdef IOS_BUILD\n\t{\n\t\t/* CALIBRATION: bright blinking bars at the top and bottom of the real screen. If they are visible on the\n\t\t   device but the game picture is black -> presenting works. If they are NOT visible -> the GL view is not shown. */\n\t\tGLboolean sc = glIsEnabled(GL_SCISSOR_TEST), cm[4];\n\t\tGLint box[4];\n\t\tGLfloat cc[4];\n\t\tunsigned ph = (g_dbgSwaps / 15) & 1;\n\t\tglGetIntegerv(GL_SCISSOR_BOX, box);\n\t\tglGetFloatv(GL_COLOR_CLEAR_VALUE, cc);\n\t\tglGetBooleanv(GL_COLOR_WRITEMASK, cm);\n\t\tglColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);\n\t\tglEnable(GL_SCISSOR_TEST);\n\t\tglScissor(0, winHeight - 40, winWidth, 40);\n\t\tglClearColor(1.0f, ph ? 1.0f : 0.0f, ph ? 0.0f : 1.0f, 1.0f);\n\t\tglClear(GL_COLOR_BUFFER_BIT);\n\t\tglScissor(0, 0, winWidth, 40);\n\t\tglClearColor(0.0f, 1.0f, ph ? 1.0f : 0.0f, 1.0f);\n\t\tglClear(GL_COLOR_BUFFER_BIT);\n\t\tglClearColor(cc[0], cc[1], cc[2], cc[3]);\n\t\tglColorMask(cm[0], cm[1], cm[2], cm[3]);\n\t\tglScissor(box[0], box[1], box[2], box[3]);\n\t\tif (!sc)\n\t\t\tglDisable(GL_SCISSOR_TEST);\n\t\tif (g_dbgSwaps <= 3)\n\t\t\tfprintf(stderr, "[gl] present #%u: window flags=0x%x (shown=%d hidden=%d minimized=%d focus=%d) currentCtx==ours:%d currentWindow==ours:%d\\n",\n\t\t\t\tg_dbgSwaps, (unsigned)SDL_GetWindowFlags(sdlWin), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_SHOWN), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_HIDDEN),\n\t\t\t\t!!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_MINIMIZED), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_INPUT_FOCUS),\n\t\t\t\tSDL_GL_GetCurrentContext() == g_glCtx, SDL_GL_GetCurrentWindow() == sdlWin);\n\t}\n#endif\n#ifdef IOS_BUILD\n\tunsigned presentT0 = SDL_GetTicks();\n#endif\n\tSDL_GL_SwapWindow(sdlWin);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps <= 3)\n\t{\n\t\tconst char *err = SDL_GetError();\n\t\tfprintf(stderr, "[gl] SDL_GL_SwapWindow done in %ums, SDL error: \'%s\'\\n", SDL_GetTicks() - presentT0, err ? err : "");\n\t\tglDbg("SDL_GL_SwapWindow");\n\t}\n#endif'),
+          ])
           print("patches applied")
           PY
 
@@ -317,6 +343,7 @@ jobs:
         run: |
           cat > wrapper/src/IOSOverlay.m <<'EOF'
           #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
           #include <SDL2/SDL.h>
           #include <SDL2/SDL_syswm.h>
           #include <execinfo.h>
@@ -463,6 +490,8 @@ jobs:
           static void atExitLog(void) { if (!g_exiting) iosLogExit("exit() / atexit handler"); if (g_flagPath[0]) unlink(g_flagPath); }
           extern unsigned g_iosSwapCount;
           extern int g_iosGamePixels;
+          void iosDumpViews(const char *tag);
+          extern unsigned long g_iosGameHeapBytes, g_iosGameHeapPeak;
           static void *heartbeat(void *arg) {
             uint32_t last = 0, lastSwaps = 0; unsigned sec = 0;
             for (;;) {
@@ -473,9 +502,11 @@ jobs:
               if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&ti, &tc) == KERN_SUCCESS) rss = (unsigned)(ti.resident_size >> 20);
               vm_statistics_data_t vm; mach_msg_type_number_t vc = HOST_VM_INFO_COUNT;
               if (host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&vm, &vc) == KERN_SUCCESS) freeMB = (unsigned)(((unsigned long long)vm.free_count * 4096ull) >> 20);
+              unsigned fp = 0; { task_vm_info_data_t vi; memset(&vi, 0, sizeof vi); mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
+                if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vcnt) == KERN_SUCCESS) fp = (unsigned)(vi.phys_footprint >> 20); }
               const char *nm = "?"; unsigned dep = 0; Dl_info di;
               if (now) { TrEnt *e = &g_tr[(now - 1) & (TR_N - 1)]; dep = e->depth; if (dladdr(e->fn, &di) && di.dli_sname) nm = di.dli_sname; }
-              fprintf(stderr, "[hb] t=%us calls=%u rss=%uMB free=%uMB fps=%u picture=%s last=%s d=%u%s\n", sec, now, rss, freeMB, swaps - lastSwaps,
+              fprintf(stderr, "[hb] t=%us calls=%u rss=%uMB footprint=%uMB gameheap=%luMB(peak %luMB) free=%uMB fps=%u picture=%s last=%s d=%u%s\n", sec, now, rss, fp, g_iosGameHeapBytes >> 20, g_iosGameHeapPeak >> 20, freeMB, swaps - lastSwaps,
                       g_iosGamePixels ? "visible" : "BLACK", nm, dep, now == last ? " (NO PROGRESS)" : "");
               // hot functions of the last second (game code + Win32 wrappers)
               {
@@ -492,7 +523,8 @@ jobs:
                 for (int i = 0; i < HIST_N; ++i) g_hist[i].cnt = 0;
                 fprintf(stderr, "[hot]%s\n", line);
               }
-              if (sec == 4 || sec == 6 || sec == 8 || sec == 10 || sec == 13 || sec == 20) dumpTrace(40);
+              if (sec == 2 || sec == 5 || sec == 9) { int scs = (int)sec; dispatch_async(dispatch_get_main_queue(), ^{ char tag[24]; snprintf(tag, sizeof tag, "t=%ds", scs); iosDumpViews(tag); }); }
+              if (sec == 4 || sec == 6 || sec == 8 || (sec >= 9 && sec <= 14) || sec == 20) dumpTrace(40);
               last = now; lastSwaps = swaps;
             }
             return NULL;
@@ -548,7 +580,7 @@ jobs:
                                   "text.ita", "text.spa", "text.swe", "nfs2se.conf.template", "nfs2se.conf"};
             for (size_t i = 0; i < sizeof(need)/sizeof(need[0]); ++i) logPath(dir, need[i]);
             NSSetUncaughtExceptionHandler(&uncaughtHandler);
-            int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
+            int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGQUIT, SIGXCPU, SIGHUP};
             for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) iosSignal(sigs[i], crashHandler);
             SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
             SDL_LogSetOutputFunction(sdlLogOut, NULL);
@@ -611,6 +643,25 @@ jobs:
           }
           @end
 
+          static void dumpView(UIView *v, int depth) {
+            char pad[32]; int pn = depth * 2; if (pn > 30) pn = 30; memset(pad, ' ', pn); pad[pn] = 0;
+            CGFloat rr = 0, gg = 0, bb = 0, aa = 0; [v.backgroundColor getRed:&rr green:&gg blue:&bb alpha:&aa];
+            fprintf(stderr, "[ui] %s%s frame=%.0f,%.0f %.0fx%.0f hidden=%d alpha=%.2f opaque=%d bg=%.2f,%.2f,%.2f,%.2f scale=%.1f touch=%d\n", pad, class_getName([v class]),
+                    v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, v.hidden, v.alpha, v.opaque, rr, gg, bb, aa, v.contentScaleFactor, v.userInteractionEnabled);
+            Class eagl = NSClassFromString(@"CAEAGLLayer");
+            if (eagl && [v.layer isKindOfClass:eagl])
+              fprintf(stderr, "[ui] %s  CAEAGLLayer opaque=%d hidden=%d drawableProperties=%s\n", pad, v.layer.opaque, v.layer.hidden, [[[v.layer valueForKey:@"drawableProperties"] description] UTF8String]);
+            if (depth < 5) for (UIView *sub in v.subviews) dumpView(sub, depth + 1);
+          }
+          void iosDumpViews(const char *tag) {
+            UIApplication *app = [UIApplication sharedApplication];
+            fprintf(stderr, "[ui] ---- view hierarchy (%s) ---- screen=%.0fx%.0f scale=%.1f appState=%d(0 active,1 inactive,2 bg) windows=%lu\n", tag,
+                    [UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height, [UIScreen mainScreen].scale, (int)app.applicationState, (unsigned long)app.windows.count);
+            for (UIWindow *w in app.windows) {
+              fprintf(stderr, "[ui] window %s level=%.0f key=%d rootVC=%s\n", class_getName([w class]), (double)w.windowLevel, (int)w.isKeyWindow, w.rootViewController ? class_getName([w.rootViewController class]) : "none");
+              dumpView(w, 1);
+            }
+          }
           void iosOverlayInstall(SDL_Window *win) {
             SDL_AddEventWatch(evWatch, NULL);
             [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
@@ -645,6 +696,7 @@ jobs:
             [t setTitle:@"PAD" forState:UIControlStateNormal]; t.titleLabel.font = [UIFont boldSystemFontOfSize:11];
             [t addTarget:[NFSToggle class] action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
             [root addSubview:t];
+            iosDumpViews("install");
           }
           EOF
 

@@ -313,7 +313,7 @@ jobs:
           echo "misaligned flag: '$MA'"
           T="-target armv7-apple-ios$IOS_MIN -isysroot $SDK -O2 -DNDEBUG -fno-modules -fno-strict-aliasing $MA -Wno-error -w -I$GITHUB_WORKSPACE/sdl-out/include -I$GITHUB_WORKSPACE/compat"
           echo "== C++ (translated game)"
-          clang++ $T -std=gnu++14 -stdlib=libc++ $CXXINC -fno-cxx-modules -fno-rtti -fno-exceptions \
+          clang++ $T -std=gnu++14 -stdlib=libc++ $CXXINC -fno-cxx-modules -fno-rtti -fno-exceptions -Wno-c++11-narrowing -Wno-narrowing \
             -include $GITHUB_WORKSPACE/compat/ios_compat.h -c Cpp/NFS2SE.cpp -o $OUT/NFS2SE.o
           for f in DInput EAcsnd FetchTrackRecords Glide2x Kernel32 Timer User32 WinMM Wrapper Wsock32; do
             echo "== C $f"

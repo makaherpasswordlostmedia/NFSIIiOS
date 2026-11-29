@@ -181,6 +181,101 @@ jobs:
             ('\tif (!handle)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)',
              '\tif (!handle || (intptr_t)handle == -1)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)'),
           ])
+          # Game files on the device are UPPERCASE, but convertFilePath() lowercases every path and the
+          # iOS filesystem is case-sensitive -> ENOENT. Fix it centrally: every caller of convertFilePath()
+          # (CreateFileA, fopen, DeleteFile, SetCurrentDirectory, ...) gets the path resolved case-insensitively
+          # against what really exists on disk (component by component). Missing tail is kept as is, so
+          # creating new files still works.
+          CI_HELPER = r'''#ifdef IOS_BUILD
+          #include <dirent.h>
+          #include <strings.h>
+          static char *convertFilePathRaw(const char *srcPth, BOOL convToLower);
+          static char *ciFixPath(char *path)
+          {
+          	char *out, *res;
+          	const char *s = path;
+          	size_t len = 0;
+          	int missing = 0;
+          	if (access(path, F_OK) == 0)
+          		return path;
+          	out = calloc(1, 2);
+          	if (*s == '/')
+          	{
+          		out[len++] = '/';
+          		++s;
+          	}
+          	while (*s)
+          	{
+          		const char *e = strchr(s, '/');
+          		size_t n = e ? (size_t)(e - s) : strlen(s);
+          		char comp[512], found[512];
+          		if (n == 0)
+          		{
+          			++s;
+          			continue;
+          		}
+          		if (n >= sizeof comp)
+          			n = sizeof comp - 1;
+          		memcpy(comp, s, n);
+          		comp[n] = 0;
+          		found[0] = 0;
+          		if (!missing)
+          		{
+          			DIR *d = opendir(len ? out : ".");
+          			struct dirent *de;
+          			if (d)
+          			{
+          				while ((de = readdir(d)))
+          				{
+          					if (!strcasecmp(de->d_name, comp) && strlen(de->d_name) < sizeof found)
+          					{
+          						if (!found[0] || !strcmp(de->d_name, comp))
+          							strcpy(found, de->d_name);
+          					}
+          				}
+          				closedir(d);
+          			}
+          			if (!found[0])
+          				missing = 1;
+          		}
+          		res = realloc(out, len + strlen(found[0] ? found : comp) + 3);
+          		out = res;
+          		if (len && out[len - 1] != '/')
+          			out[len++] = '/';
+          		strcpy(out + len, found[0] ? found : comp);
+          		len += strlen(out + len);
+          		s += n;
+          		if (*s == '/')
+          			++s;
+          	}
+          	free(path);
+          	return out;
+          }
+          char *convertFilePath(const char *srcPth, BOOL convToLower)
+          {
+          	return ciFixPath(convertFilePathRaw(srcPth, convToLower));
+          }
+          #endif
+          '''
+          patch("Wrapper.c", [
+            ('char *convertFilePath(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;',
+             CI_HELPER + '#ifdef IOS_BUILD\nstatic\n#endif\nchar *'
+             '#ifdef IOS_BUILD\nconvertFilePathRaw\n#else\nconvertFilePath\n#endif\n'
+             '(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;'),
+          ])
+          # Crash fix: sound bank loader (sub_4760F0 -> sub_485364 -> sub_48637C) dereferences the
+          # buffer returned by the file loader without a NULL check. If fesfx.bnk (or any .bnk) is
+          # missing, the buffer is NULL -> "cmp [0], 'BNKl'" -> SIGSEGV. Return error -7 (bad format)
+          # instead; the caller (sub_4760F0) already handles any result != 7 by just storing it.
+          patch("Cpp/NFS2SE.cpp", [
+            ('#include <cstdlib>\n',
+             '#include <cstdlib>\n#include <cstdio>\n'),
+            ('Fn(void) Game::_sub_485364()\n{\n\tpush32(ebx);\n\tebx = edx; //mov\n',
+             'Fn(void) Game::_sub_485364()\n{\n\tpush32(ebx);\n'
+             '\tif (!edx)\n\t{\n\t\tfprintf(stderr, "[snd] sound bank buffer is NULL (bank file missing?) - skipping\\n");\n'
+             '\t\teax = 0xFFFFFFF9;\n\t\tpop32(ebx);\n\t\treturn;\n\t}\n'
+             '\tebx = edx; //mov\n'),
+          ])
           print("patches applied")
           PY
 

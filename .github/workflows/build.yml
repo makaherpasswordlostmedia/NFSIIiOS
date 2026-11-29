@@ -326,7 +326,7 @@ jobs:
           clang $T -std=gnu99 -fobjc-arc -DIOS_BUILD -include $GITHUB_WORKSPACE/compat/av_compat.h -x objective-c -c IOSOverlay.m -o $OUT/IOSOverlay.o
           echo "== link"
           clang++ -target armv7-apple-ios$IOS_MIN -isysroot $SDK -stdlib=libc++ \
-            -o $OUT/nfs2se $OUT/*.o $GITHUB_WORKSPACE/sdl-out/lib/libSDL2.a \
+            -o $OUT/nfs2se $OUT/*.o $GITHUB_WORKSPACE/sdl-out/lib/libSDL2main.a $GITHUB_WORKSPACE/sdl-out/lib/libSDL2.a \
             -framework UIKit -framework Foundation -framework OpenGLES -framework QuartzCore \
             -framework CoreGraphics -framework AudioToolbox -framework CoreAudio -framework AVFoundation \
             -framework CoreMotion -framework GameController -framework CoreFoundation \

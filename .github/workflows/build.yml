@@ -263,6 +263,7 @@ jobs:
           @end
           #endif
           AVH
+          printf '#include <Availability.h>\n' > compat/AvailabilityVersions.h
           cat > ios.toolchain.cmake <<EOF
           set(CMAKE_SYSTEM_NAME iOS)
           set(CMAKE_OSX_ARCHITECTURES armv7)
@@ -273,7 +274,7 @@ jobs:
           set(CMAKE_OBJC_COMPILER clang)
           set(CMAKE_C_FLAGS_INIT "-target armv7-apple-ios$IOS_MIN -fno-modules")
           set(CMAKE_CXX_FLAGS_INIT "-target armv7-apple-ios$IOS_MIN -fno-modules -fno-cxx-modules -stdlib=libc++ $CXXINC")
-          set(CMAKE_OBJC_FLAGS_INIT "-target armv7-apple-ios$IOS_MIN -fno-modules -fobjc-arc -include $PWD/compat/av_compat.h")
+          set(CMAKE_OBJC_FLAGS_INIT "-target armv7-apple-ios$IOS_MIN -fno-modules -fobjc-arc -I$PWD/compat -include $PWD/compat/av_compat.h")
           set(CMAKE_AR $THEOS/toolchain/linux/iphone/bin/llvm-ar CACHE FILEPATH "")
           set(CMAKE_RANLIB $THEOS/toolchain/linux/iphone/bin/llvm-ranlib CACHE FILEPATH "")
           set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
@@ -282,6 +283,12 @@ jobs:
             -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_TESTS=OFF \
             -DSDL_HIDAPI=OFF -DSDL_HIDAPI_JOYSTICK=OFF -DSDL_HIDAPI_LIBUSB=OFF \
             -DCMAKE_INSTALL_PREFIX=$PWD/sdl-out -DCMAKE_BUILD_TYPE=Release
+          # MFi gamepad driver needs GameController APIs far newer than the 9.3 SDK; drop it.
+          # (accelerometer-as-joystick lived there too; on-screen buttons still work)
+          grep -rl "SDL_JOYSTICK_MFI" sdl-build --include=*.h | while read h; do
+            echo "disabling MFI in $h"
+            sed -i 's|^#define SDL_JOYSTICK_MFI.*|/* SDL_JOYSTICK_MFI disabled */|' "$h"
+          done
           cmake --build sdl-build
           cmake --install sdl-build
           ls sdl-out/lib sdl-out/include/SDL2 | head

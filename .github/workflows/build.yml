@@ -149,6 +149,12 @@ jobs:
              'const char g_vShaderSrc[] ='),
             ('glBindFramebuffer(GL_FRAMEBUFFER, 0);', 'glBindFramebuffer(GL_FRAMEBUFFER, DEFAULT_FB);'),
           ])
+          patch("Wrapper.c", [
+            ('int main(int argc, char *argv[])\n{\n\tvoid nfs2seEntrypoint();',
+             'int main(int argc, char *argv[])\n{\n#ifdef IOS_BUILD\n\t{\n\t\textern void iosLogInit(void);\n\t\tiosLogInit();\n\t}\n#endif\n\tvoid nfs2seEntrypoint();'),
+            ('fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n\t\tfflush(stderr);',
+             'fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n#ifdef IOS_BUILD\n\t\t{\n\t\t\textern void iosLogBacktrace(int sig);\n\t\t\tiosLogBacktrace(sig);\n\t\t}\n#endif\n\t\tfflush(stderr);'),
+          ])
           print("patches applied")
           PY
 
@@ -158,6 +164,75 @@ jobs:
           #import <UIKit/UIKit.h>
           #include <SDL2/SDL.h>
           #include <SDL2/SDL_syswm.h>
+          #include <execinfo.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <time.h>
+          #include <sys/stat.h>
+          #include <sys/utsname.h>
+
+          // ---- logging: Documents/nfs2se_data/nfs2se_log.txt (previous run -> nfs2se_log_prev.txt)
+          void iosLogBacktrace(int sig) {
+            void *bt[64];
+            int n = backtrace(bt, 64);
+            fprintf(stderr, "\n*** signal %d, backtrace (%d frames) ***\n", sig, n);
+            fflush(stderr);
+            backtrace_symbols_fd(bt, n, fileno(stderr));
+            fsync(fileno(stderr));
+          }
+          static void crashHandler(int sig) {
+            iosLogBacktrace(sig);
+            signal(sig, SIG_DFL);
+            raise(sig);
+          }
+          static void uncaughtHandler(NSException *e) {
+            fprintf(stderr, "\n*** Uncaught ObjC exception: %s: %s\n", [[e name] UTF8String], [[e reason] UTF8String]);
+            for (NSString *s in [e callStackSymbols]) fprintf(stderr, "%s\n", [s UTF8String]);
+            fflush(stderr);
+          }
+          static void SDLCALL sdlLogOut(void *ud, int cat, SDL_LogPriority pr, const char *msg) {
+            fprintf(stderr, "[SDL cat=%d prio=%d] %s\n", cat, (int)pr, msg);
+          }
+          static void logPath(const char *dir, const char *name) {
+            char p[1200]; struct stat st;
+            snprintf(p, sizeof p, "%s/%s", dir, name);
+            if (stat(p, &st) == 0) fprintf(stderr, "  [ok]      %s%s\n", name, S_ISDIR(st.st_mode) ? "/" : "");
+            else                   fprintf(stderr, "  [MISSING] %s\n", name);
+          }
+          void iosLogInit(void) {
+            const char *home = getenv("HOME");
+            if (!home) return;
+            char dir[1024], path[1100], prev[1120];
+            snprintf(dir, sizeof dir, "%s/Documents/nfs2se_data", home);
+            mkdir(dir, 0755);
+            snprintf(path, sizeof path, "%s/nfs2se_log.txt", dir);
+            snprintf(prev, sizeof prev, "%s/nfs2se_log_prev.txt", dir);
+            rename(path, prev);
+            if (!freopen(path, "w", stderr)) return;
+            dup2(fileno(stderr), fileno(stdout));
+            setvbuf(stderr, NULL, _IONBF, 0);
+            setvbuf(stdout, NULL, _IONBF, 0);
+            struct utsname u; uname(&u);
+            time_t t = time(NULL);
+            fprintf(stderr, "NFS2SE iOS log, %s", ctime(&t));
+            fprintf(stderr, "device %s, iOS %s, built %s %s\n", u.machine,
+                    [[[UIDevice currentDevice] systemVersion] UTF8String], __DATE__, __TIME__);
+            SDL_version v; SDL_GetVersion(&v);
+            fprintf(stderr, "SDL %d.%d.%d\n", v.major, v.minor, v.patch);
+            fprintf(stderr, "data dir: %s\n", dir);
+            const char *need[] = {"fedata", "gamedata", "install.win", "text.eng", "text.fre", "text.ger",
+                                  "text.ita", "text.spa", "text.swe", "nfs2se.conf.template", "nfs2se.conf"};
+            for (size_t i = 0; i < sizeof(need)/sizeof(need[0]); ++i) logPath(dir, need[i]);
+            NSSetUncaughtExceptionHandler(&uncaughtHandler);
+            int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
+            for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) signal(sigs[i], crashHandler);
+            SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
+            SDL_LogSetOutputFunction(sdlLogOut, NULL);
+            fprintf(stderr, "log init ok\n");
+          }
+
 
           typedef struct { const char *label; SDL_Keycode sym; SDL_Scancode sc; CGFloat x, y, w, h; } Btn;
           static const Btn kButtons[] = {

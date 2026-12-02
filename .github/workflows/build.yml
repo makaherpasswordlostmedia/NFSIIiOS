@@ -169,12 +169,110 @@ jobs:
             ('fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n\t\tfflush(stderr);',
              'fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n#ifdef IOS_BUILD\n\t\t{\n\t\t\textern void iosLogBacktrace(int sig);\n\t\t\tiosLogBacktrace(sig);\n\t\t}\n#endif\n\t\tfflush(stderr);'),
           ])
+          HELPER = r'''#ifdef IOS_BUILD
+          #include <dirent.h>
+          /* The iOS file system is case-sensitive, the game uses Windows (case-insensitive) names.
+             iosFixCase() rewrites "path" in place so every component matches the real on-disk spelling,
+             and logs what is really in the directory when something is missing. */
+          static int g_fixLogs;
+          static void iosLogDirList(const char *dir)
+          {
+          	DIR *d = opendir(dir);
+          	int n = 0;
+          	struct dirent *e;
+          	fprintf(stderr, "[io]   contents of '%s':", dir);
+          	if (!d)
+          	{
+          		fprintf(stderr, " (cannot open, errno %d)\n", errno);
+          		return;
+          	}
+          	while ((e = readdir(d)) && n < 40)
+          	{
+          		if (e->d_name[0] == '.')
+          			continue;
+          		fprintf(stderr, " %s", e->d_name);
+          		++n;
+          	}
+          	closedir(d);
+          	fprintf(stderr, "%s\n", n >= 40 ? " ..." : "");
+          }
+          static void iosFixCase(char *path)
+          {
+          	struct stat st;
+          	char cur[1024];
+          	size_t curLen;
+          	char *comp = path;
+          	if (!stat(path, &st))
+          		return;
+          	if (*path == '/')
+          	{
+          		strcpy(cur, "/");
+          		curLen = 1;
+          		++comp;
+          	}
+          	else
+          	{
+          		strcpy(cur, ".");
+          		curLen = 1;
+          	}
+          	while (*comp)
+          	{
+          		char *end = strchr(comp, '/');
+          		size_t len = end ? (size_t)(end - comp) : strlen(comp);
+          		if (len && !(len == 1 && comp[0] == '.') && !(len == 2 && comp[0] == '.' && comp[1] == '.'))
+          		{
+          			int found = 0;
+          			DIR *d = opendir(cur);
+          			if (d)
+          			{
+          				struct dirent *e;
+          				while ((e = readdir(d)))
+          				{
+          					if (strlen(e->d_name) == len && !strncasecmp(e->d_name, comp, len))
+          					{
+          						memcpy(comp, e->d_name, len);
+          						found = 1;
+          						break;
+          					}
+          				}
+          				closedir(d);
+          			}
+          			if (!found)
+          			{
+          				if (g_fixLogs++ < 80)
+          				{
+          					fprintf(stderr, "[io] NOT FOUND: '%s' (no entry '%.*s' in '%s')\n", path, (int)len, comp, cur);
+          					iosLogDirList(cur);
+          				}
+          				return;
+          			}
+          		}
+          		if (curLen + 1 + len >= sizeof(cur))
+          			return;
+          		if (cur[curLen - 1] != '/')
+          			cur[curLen++] = '/';
+          		memcpy(cur + curLen, comp, len);
+          		curLen += len;
+          		cur[curLen] = 0;
+          		if (!end)
+          			break;
+          		comp = end + 1;
+          	}
+          	if (g_fixLogs++ < 80)
+          		fprintf(stderr, stat(path, &st) ? "[io] still missing after case fix: '%s'\n" : "[io] case fixed -> '%s'\n", path);
+          }
+          #endif
+
+          '''
+          patch("Wrapper.c", [
+            ('static char *createSettingsDirPath(const char *subdir, const char *fn)',
+             HELPER + 'static char *createSettingsDirPath(const char *subdir, const char *fn)'),
+            ('#endif\n\t}\n\treturn tmpFileName;\n}',
+             '#endif\n\t}\n#ifdef IOS_BUILD\n\tiosFixCase(tmpFileName);\n#endif\n\treturn tmpFileName;\n}'),
+          ])
           patch("Kernel32.c", [
             ('\tfree(tmpFileName);\n\n\treturn file ? file : (File *)-1;',
              '#ifdef IOS_BUILD\n\tfprintf(stderr, "[io] CreateFileA \\"%s\\" -> \\"%s\\" access=0x%x flags=0x%x -> %s (fd=%d errno=%d)\\n", fileName, tmpFileName, desiredAccess, flagsAndAttributes, file ? "OK" : "FAIL", fd, errno);\n#endif\n\tfree(tmpFileName);\n\n\treturn file ? file : (File *)-1;'),
-            ('REALIGN STDCALL void ExitProcess_wrap(uint32_t exitCode)\n{\n\texit_func();\n\texit(exitCode);',
-             'REALIGN STDCALL void ExitProcess_wrap(uint32_t exitCode)\n{\n#ifdef IOS_BUILD\n\t{\n\t\textern void iosLogExit(const char *);\n'
-             '\t\tfprintf(stderr, "[exit] game called ExitProcess(%u)\\n", exitCode);\n\t\tiosLogExit("ExitProcess");\n\t}\n#endif\n\texit_func();\n\texit(exitCode);'),
             ('{\n\tstruct stat stat;\n\tif (!fstat(file->fd, &stat))\n\t\treturn stat.st_size;\n\treturn -1;\n}\nREALIGN STDCALL FileMapping *CreateFileMappingA_wrap',
              '{\n\tstruct stat stat;\n\tif (!file || (intptr_t)file == -1)\n\t{\n\t\tfprintf(stderr, "[io] GetFileSize on INVALID handle %p\\n", (void *)file);\n\t\treturn -1;\n\t}\n\tif (!fstat(file->fd, &stat))\n\t\treturn stat.st_size;\n\treturn -1;\n}\nREALIGN STDCALL FileMapping *CreateFileMappingA_wrap'),
             ('{\n\treturn lseek(file->fd, distanceToMove, moveMethod);\n}',
@@ -184,158 +282,6 @@ jobs:
             ('\tif (!handle)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)',
              '\tif (!handle || (intptr_t)handle == -1)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)'),
           ])
-          # Game files on the device are UPPERCASE, but convertFilePath() lowercases every path and the
-          # iOS filesystem is case-sensitive -> ENOENT. Fix it centrally: every caller of convertFilePath()
-          # (CreateFileA, fopen, DeleteFile, SetCurrentDirectory, ...) gets the path resolved case-insensitively
-          # against what really exists on disk (component by component). Missing tail is kept as is, so
-          # creating new files still works.
-          CI_HELPER = r'''#ifdef IOS_BUILD
-          #include <dirent.h>
-          #include <strings.h>
-          static char *convertFilePathRaw(const char *srcPth, BOOL convToLower);
-          static char *ciFixPath(char *path)
-          {
-          	char *out, *res;
-          	const char *s = path;
-          	size_t len = 0;
-          	int missing = 0;
-          	if (access(path, F_OK) == 0)
-          		return path;
-          	out = calloc(1, 2);
-          	if (*s == '/')
-          	{
-          		out[len++] = '/';
-          		++s;
-          	}
-          	while (*s)
-          	{
-          		const char *e = strchr(s, '/');
-          		size_t n = e ? (size_t)(e - s) : strlen(s);
-          		char comp[512], found[512];
-          		if (n == 0)
-          		{
-          			++s;
-          			continue;
-          		}
-          		if (n >= sizeof comp)
-          			n = sizeof comp - 1;
-          		memcpy(comp, s, n);
-          		comp[n] = 0;
-          		found[0] = 0;
-          		if (!missing)
-          		{
-          			DIR *d = opendir(len ? out : ".");
-          			struct dirent *de;
-          			if (d)
-          			{
-          				while ((de = readdir(d)))
-          				{
-          					if (!strcasecmp(de->d_name, comp) && strlen(de->d_name) < sizeof found)
-          					{
-          						if (!found[0] || !strcmp(de->d_name, comp))
-          							strcpy(found, de->d_name);
-          					}
-          				}
-          				closedir(d);
-          			}
-          			if (!found[0])
-          				missing = 1;
-          		}
-          		res = realloc(out, len + strlen(found[0] ? found : comp) + 3);
-          		out = res;
-          		if (len && out[len - 1] != '/')
-          			out[len++] = '/';
-          		strcpy(out + len, found[0] ? found : comp);
-          		len += strlen(out + len);
-          		s += n;
-          		if (*s == '/')
-          			++s;
-          	}
-          	free(path);
-          	return out;
-          }
-          char *convertFilePath(const char *srcPth, BOOL convToLower)
-          {
-          	return ciFixPath(convertFilePathRaw(srcPth, convToLower));
-          }
-          #endif
-          '''
-          patch("Wrapper.c", [
-            ('char *convertFilePath(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;',
-             CI_HELPER + '#ifdef IOS_BUILD\n#define CFP_NAME convertFilePathRaw\n#define CFP_STATIC static\n'
-             '#else\n#define CFP_NAME convertFilePath\n#define CFP_STATIC\n#endif\n'
-             'CFP_STATIC char *CFP_NAME(const char *srcPth, BOOL convToLower)\n{\n\tchar *tmpFileName = NULL;'),
-          ])
-          # Crash fix: sound bank loader (sub_4760F0 -> sub_485364 -> sub_48637C) dereferences the
-          # buffer returned by the file loader without a NULL check. If fesfx.bnk (or any .bnk) is
-          # missing, the buffer is NULL -> "cmp [0], 'BNKl'" -> SIGSEGV. Return error -7 (bad format)
-          # instead; the caller (sub_4760F0) already handles any result != 7 by just storing it.
-          patch("Cpp/NFS2SE.cpp", [
-            ('#include <cstdlib>\n',
-             '#include <cstdlib>\n#include <cstdio>\n'),
-            ('Fn(void) Game::_sub_485364()\n{\n\tpush32(ebx);\n\tebx = edx; //mov\n',
-             'Fn(void) Game::_sub_485364()\n{\n\tpush32(ebx);\n'
-             '\tif (!edx)\n\t{\n\t\tfprintf(stderr, "[snd] sound bank buffer is NULL (bank file missing?) - skipping\\n");\n'
-             '\t\teax = 0xFFFFFFF9;\n\t\tpop32(ebx);\n\t\treturn;\n\t}\n'
-             '\tebx = edx; //mov\n'),
-          ])
-          patch("User32.c", [
-            ('case SDL_QUIT:\n\t\t\t\t\ttimerID = SDL_AddTimer(2500, watchdogTimer, NULL);',
-             'case SDL_QUIT:\n#ifdef IOS_BUILD\n\t\t\t\t\tfprintf(stderr, "[exit] SDL_QUIT received: exit in 2.5s\\n");\n#endif\n\t\t\t\t\ttimerID = SDL_AddTimer(2500, watchdogTimer, NULL);'),
-          ])
-          # ---- GL diagnostics for the black screen (logs only, no behaviour change)
-          patch("Glide2x/OpenGL2.c", [
-            ('static BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;\n\tglGetShaderiv(shader, GL_COMPILE_STATUS, &status);\n',
-             '#ifdef IOS_BUILD\nstatic unsigned g_dbgTris, g_dbgDraws, g_dbgSwaps, g_dbgClears, g_dbgLog, g_dbgLfbLocks, g_dbgLfbUnlocks, g_dbgTexDl;\nstatic unsigned g_dbgLastTick;\nunsigned g_iosSwapCount;\nint g_iosGamePixels;\nstatic int g_dbgPrevHas;\nstatic void glDbg(const char *where)\n{\n\tGLenum e;\n\tint n = 0;\n\twhile ((e = glGetError()) != GL_NO_ERROR && n++ < 8)\n\t\tfprintf(stderr, "[gl] GL ERROR 0x%x after %s\\n", e, where);\n}\n#else\n# define glDbg(w) ((void)0)\n#endif\n\nstatic BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;\n\tglGetShaderiv(shader, GL_COMPILE_STATUS, &status);\n#ifdef IOS_BUILD\n\tfprintf(stderr, "[gl] shader %u compile: %s\\n", (unsigned)shader, status ? "OK" : "FAILED");\n#endif\n'),
-            ('static BOOL checkShaderProgram(GLuint program)\n{\n\tGLint status = 0;\n\tglGetProgramiv(program, GL_LINK_STATUS, &status);\n',
-             'static BOOL checkShaderProgram(GLuint program)\n{\n\tGLint status = 0;\n\tglGetProgramiv(program, GL_LINK_STATUS, &status);\n#ifdef IOS_BUILD\n\tfprintf(stderr, "[gl] program %u link: %s\\n", (unsigned)program, status ? "OK" : "FAILED");\n#endif\n'),
-            ('\tif (!loadShaders())\n\t{\n\t\tshaderError = true;\n\t\traise(SIGABRT);\n\t}\n}\nstatic void destroyContext',
-             '\tif (!loadShaders())\n\t{\n\t\tshaderError = true;\n\t\traise(SIGABRT);\n\t}\n#ifdef IOS_BUILD\n\t{\n\t\tGLint maxTex = 0;\n\t\tglGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);\n\t\tfprintf(stderr, "[gl] context created. VENDOR=%s RENDERER=%s VERSION=%s GLSL=%s MAX_TEXTURE_SIZE=%d\\n",\n\t\t\t(const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION),\n\t\t\t(const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), (int)maxTex);\n\t\tfprintf(stderr, "[gl] extensions: %s\\n", (const char *)glGetString(GL_EXTENSIONS));\n\t\tglDbg("createContext");\n\t}\n#endif\n}\nstatic void destroyContext'),
-            ('\tif (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)\n',
-             '#ifdef IOS_BUILD\n\tfprintf(stderr, "[gl] game FBO %dx%d tex=%u depth=%u status=0x%x (0x8cd5 = complete)\\n", (int)w, (int)h,\n\t\t(unsigned)g_framebufferTexture, (unsigned)g_framebufferDepth, (unsigned)glCheckFramebufferStatus(GL_FRAMEBUFFER));\n\tglDbg("createFrameBuffer");\n#endif\n\tif (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)\n'),
-            ('\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n\tg_trianglesCount = 0;',
-             '#ifdef IOS_BUILD\n\tg_dbgTris += g_trianglesCount;\n\t++g_dbgDraws;\n#endif\n\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n\tg_trianglesCount = 0;'),
-            ('\tglClearColor(r, g, b, a);\n#ifdef GLES2\n\tglClearDepthf(depth / 65535.0f);',
-             '#ifdef IOS_BUILD\n\tif (++g_dbgClears <= 6)\n\t\tfprintf(stderr, "[gl] grBufferClear color=%08x alpha=%u -> rgba %.2f %.2f %.2f %.2f\\n", (unsigned)color, (unsigned)alpha, r, g, b, a);\n#endif\n\tglClearColor(r, g, b, a);\n#ifdef GLES2\n\tglClearDepthf(depth / 65535.0f);'),
-            ('\thandleDpr();\n\n\tgrClipWindow(0, 0, 640, 480);\n\n\treturn true;',
-             '\thandleDpr();\n#ifdef IOS_BUILD\n\t{\n\t\textern float dpr;\n\t\tint dw = 0, dh = 0, ww = 0, wh = 0;\n\t\tSDL_GetWindowSize(sdlWin, &ww, &wh);\n\t\tSDL_GL_GetDrawableSize(sdlWin, &dw, &dh);\n\t\tfprintf(stderr, "[gl] grSstWinOpen res=%d refresh=%d colorFmt=%d origin=%d col=%d aux=%d\\n", (int)screen_resolution, (int)refresh_rate, (int)color_format, (int)origin_location, nColBuffers, nAuxBuffers);\n\t\tfprintf(stderr, "[gl] window %dx%d drawable %dx%d dpr=%.2f -> win(px) %dx%d, gameFBO height %d, SDL default FBO id=%u, keepAspect=%d\\n",\n\t\t\tww, wh, dw, dh, dpr, (int)winWidth, (int)winHeight, (int)g_framebufferHeight, (unsigned)DEFAULT_FB, (int)keepAspectRatio);\n\t\tglDbg("grSstWinOpen");\n\t}\n#endif\n\n\tgrClipWindow(0, 0, 640, 480);\n\n\treturn true;'),
-            ('\tdrawTriangles();\n\n\tuseGameProgram(false);\n\n\tGLint viewportSize[4] = {};',
-             '#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 40)\n\t\tglDbg("game calls of this frame (before the last draw)");\n#endif\n\tdrawTriangles();\n#ifdef IOS_BUILD\n\tg_dbgLog = 0;\n\tif (g_dbgSwaps < 40)\n\t\tglDbg("last drawTriangles of the frame");\n\t{\n\t\tunsigned n = ++g_dbgSwaps;\n\t\tg_iosSwapCount = n;\n\t\tif (n <= 40 || n % 10 == 0)\n\t\t{\n\t\t\tint w = g_framebufferHeight * 4 / 3, h = g_framebufferHeight, i, has;\n\t\t\tint pts[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};\n\t\t\tGLubyte px[20] = {0};\n\t\t\tunsigned sum = 0, tick = SDL_GetTicks();\n\t\t\tfor (i = 0; i < 5; ++i)\n\t\t\t{\n\t\t\t\tglReadPixels(pts[i][0], pts[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px + 4 * i);\n\t\t\t\tsum += px[4 * i] + px[4 * i + 1] + px[4 * i + 2];\n\t\t\t}\n\t\t\thas = sum != 0;\n\t\t\tif (n > 1 && has != g_dbgPrevHas)\n\t\t\t\tfprintf(stderr, "[gl] *** game picture became %s at swap #%u (t=%ums) ***\\n", has ? "VISIBLE" : "BLACK", n, tick);\n\t\t\tif (n <= 40 || n % 120 == 0 || has != g_dbgPrevHas)\n\t\t\t{\n\t\t\t\tfprintf(stderr, "[gl] swap #%u t=%ums (+%ums): tris=%u draws=%u clears=%u texdl=%u | gameFBO %dx%d center=%02x%02x%02x %s\\n",\n\t\t\t\t\tn, tick, tick - g_dbgLastTick, g_dbgTris, g_dbgDraws, g_dbgClears, g_dbgTexDl, w, h, px[0], px[1], px[2], has ? "HAS PIXELS" : "ALL BLACK (5 samples)");\n\t\t\t\tg_dbgLastTick = tick;\n\t\t\t\tg_dbgTris = g_dbgDraws = g_dbgTexDl = 0;\n\t\t\t\tg_dbgLog = 1;\n\t\t\t\tglDbg("grBufferSwap(game pass)");\n\t\t\t}\n\t\t\tg_dbgPrevHas = has;\n\t\t\tg_iosGamePixels = has;\n\t\t}\n\t}\n#endif\n\n\tuseGameProgram(false);\n\n\tGLint viewportSize[4] = {};'),
-            ('\tglBindTexture(GL_TEXTURE_2D, g_framebufferTexture);\n\tglDrawArrays(GL_TRIANGLE_STRIP, 0, 4);\n\tglBindTexture(GL_TEXTURE_2D, 0);\n',
-             '\tglBindTexture(GL_TEXTURE_2D, g_framebufferTexture);\n\tglDrawArrays(GL_TRIANGLE_STRIP, 0, 4);\n\tglBindTexture(GL_TEXTURE_2D, 0);\n#ifdef IOS_BUILD\n\tif (g_dbgLog)\n\t{\n\t\tGLubyte sp[4] = {0};\n\t\tGLint fb = -1;\n\t\tglGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);\n\t\tglReadPixels(winWidth / 2, winHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sp);\n\t\tfprintf(stderr, "[gl]   display pass: bound FBO=%d viewport %d,%d %dx%d screen center=%02x%02x%02x%02x %s\\n",\n\t\t\t(int)fb, (int)xOffset, (int)(winHeight - scaledMaxY - yOffset), (int)scaledMaxX, (int)scaledMaxY, sp[0], sp[1], sp[2], sp[3],\n\t\t\t(sp[0] | sp[1] | sp[2]) ? "HAS PIXELS" : "BLACK");\n\t\tglDbg("grBufferSwap(display pass)");\n\t}\n#endif\n'),
-            ('REALIGN STDCALL void grTexDownloadMipMap(GrChipID_t tmu, uint32_t startAddress, uint32_t evenOdd, GrTexInfo *info)\n{\n',
-             'REALIGN STDCALL void grTexDownloadMipMap(GrChipID_t tmu, uint32_t startAddress, uint32_t evenOdd, GrTexInfo *info)\n{\n#ifdef IOS_BUILD\n\t++g_dbgTexDl;\n#endif\n'),
-            ('\t//TODO Remove this\n\tmemset(info, 0, sizeof(GrLfbInfo_t));\n',
-             '\t//TODO Remove this\n\tmemset(info, 0, sizeof(GrLfbInfo_t));\n#ifdef IOS_BUILD\n\tif (++g_dbgLfbLocks <= 25)\n\t\tfprintf(stderr, "[gl] grLfbLock #%u type=%d buffer=%d writeMode=%d origin=%d pixelPipeline=%d -> %s (wrapper LFB is a STUB: pixels are discarded)\\n",\n\t\t\tg_dbgLfbLocks, (int)type, (int)buffer, (int)writeMode, (int)origin, (int)pixelPipeline, type == GR_LFB_WRITE_ONLY ? "write buffer given" : "REFUSED");\n#endif\n'),
-            ('\t//TODO Remove this\n\tfree(g_lfb);\n',
-             '#ifdef IOS_BUILD\n\tif (g_lfb && ++g_dbgLfbUnlocks <= 25)\n\t{\n\t\tunsigned i, nz = 0;\n\t\tfor (i = 0; i < 640 * 480 * 2; ++i)\n\t\t\tnz += g_lfb[i] != 0;\n\t\tfprintf(stderr, "[gl] grLfbUnlock #%u: game wrote %u non-zero bytes of %u into the LFB -> %s\\n", g_dbgLfbUnlocks, nz, 640u * 480u * 2u,\n\t\t\tnz ? "DISCARDED (this would be the missing picture)" : "nothing written");\n\t}\n#endif\n\t//TODO Remove this\n\tfree(g_lfb);\n'),
-          ])
-          # ---- extra diagnostics: GL error source, game heap size, big file maps
-          patch("Glide2x/OpenGL2.c", [
-            ('static inline void drawTriangles()\n{\n\tif (g_trianglesCount == 0)\n\t\treturn;\n',
-             'static inline void drawTriangles()\n{\n\tif (g_trianglesCount == 0)\n\t\treturn;\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("state set-up before glDrawArrays");\n#endif\n'),
-            ('\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n\tg_trianglesCount = 0;',
-             '\tglDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("glDrawArrays(GL_TRIANGLES)");\n#endif\n\tg_trianglesCount = 0;'),
-            ('static void uploadTexture(TextureInfo *ti)\n{\n\tBOOL newTexture = (ti->id == 0);\n',
-             'static void uploadTexture(TextureInfo *ti)\n{\n\tBOOL newTexture = (ti->id == 0);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t\tglDbg("before uploadTexture");\n#endif\n'),
-            ('\t\tcase GR_TEXFMT_ARGB_4444:\n\t\t\tglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ti->size, ti->size, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, ti->data);\n\t\t\tbreak;\n\t}\n}',
-             '\t\tcase GR_TEXFMT_ARGB_4444:\n\t\t\tglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ti->size, ti->size, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, ti->data);\n\t\t\tbreak;\n\t}\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps < 6)\n\t{\n\t\tGLenum e = glGetError();\n\t\tif (e)\n\t\t\tfprintf(stderr, "[gl] GL ERROR 0x%x in uploadTexture: fmt=%d size=%u newTexture=%d\\n", e, (int)ti->fmt, (unsigned)ti->size, (int)newTexture);\n\t}\n#endif\n}'),
-          ])
-          patch("Wrapper.c", [
-            ('REALIGN void *calloc_wrap(size_t num, size_t size)\n{\n\treturn calloc(num, size);\n}\nREALIGN void *malloc_wrap(size_t num)\n{\n\treturn malloc(num);\n}\nREALIGN void free_wrap(void *ptr)\n{\n\tfree(ptr);\n}',
-             '#ifdef IOS_BUILD\n#include <malloc/malloc.h>\nunsigned long g_iosGameHeapBytes, g_iosGameHeapPeak;\nstatic void memNote(const char *what, void *p, size_t req)\n{\n\tif (!p)\n\t{\n\t\tfprintf(stderr, "[mem] %s(%lu) RETURNED NULL - out of memory!\\n", what, (unsigned long)req);\n\t\treturn;\n\t}\n\tsize_t sz = malloc_size(p);\n\tunsigned long tot = __sync_add_and_fetch(&g_iosGameHeapBytes, sz);\n\tif (tot > g_iosGameHeapPeak)\n\t\tg_iosGameHeapPeak = tot;\n\tif (sz >= (1u << 20))\n\t\tfprintf(stderr, "[mem] game %s %lu KB -> game heap now %lu MB\\n", what, (unsigned long)(sz >> 10), tot >> 20);\n}\n#endif\nREALIGN void *calloc_wrap(size_t num, size_t size)\n{\n#ifdef IOS_BUILD\n\tvoid *p = calloc(num, size);\n\tmemNote("calloc", p, num * size);\n\treturn p;\n#else\n\treturn calloc(num, size);\n#endif\n}\nREALIGN void *malloc_wrap(size_t num)\n{\n#ifdef IOS_BUILD\n\tvoid *p = malloc(num);\n\tmemNote("malloc", p, num);\n\treturn p;\n#else\n\treturn malloc(num);\n#endif\n}\nREALIGN void free_wrap(void *ptr)\n{\n#ifdef IOS_BUILD\n\tif (ptr)\n\t\t__sync_sub_and_fetch(&g_iosGameHeapBytes, malloc_size(ptr));\n#endif\n\tfree(ptr);\n}'),
-          ])
-          patch("Kernel32.c", [
-            ('\t\tfileMap = malloc(size + 4);\n\t\tread(fMapping->fd, fileMap, size);',
-             '\t\tfileMap = malloc(size + 4);\n#ifdef IOS_BUILD\n\t\tfprintf(stderr, "[mem] MapViewOfFile: reading WHOLE file into RAM: %u KB (%s)\\n", (unsigned)(size >> 10), fileMap ? "ok" : "malloc FAILED");\n#endif\n\t\tread(fMapping->fd, fileMap, size);'),
-          ])
-          # ---- calibration bars + presentation checks
-          patch("Glide2x/OpenGL2.c", [
-            ('static BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;',
-             '#ifdef IOS_BUILD\nstatic void dumpScreenBmp(const char *name, int w, int h)\n{\n\tsize_t rowIn = (size_t)w * 4, rowOut = ((size_t)w * 3 + 3) & ~(size_t)3, x, y;\n\tuint8_t *in = (uint8_t *)malloc(rowIn * h), *out;\n\tFILE *f;\n\tif (!in)\n\t\treturn;\n\tglReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, in);\n\tf = fopen(name, "wb");\n\tif (f)\n\t{\n\t\tuint8_t hdr[54] = {\'B\', \'M\'};\n\t\tuint32_t fsz = (uint32_t)(54 + rowOut * h), off = 54, bih = 40, isz = (uint32_t)(rowOut * h);\n\t\tint32_t ww = w, hh = h;\n\t\tmemcpy(hdr + 2, &fsz, 4);\n\t\tmemcpy(hdr + 10, &off, 4);\n\t\tmemcpy(hdr + 14, &bih, 4);\n\t\tmemcpy(hdr + 18, &ww, 4);\n\t\tmemcpy(hdr + 22, &hh, 4);\n\t\thdr[26] = 1;\n\t\thdr[28] = 24;\n\t\tmemcpy(hdr + 34, &isz, 4);\n\t\tfwrite(hdr, 1, 54, f);\n\t\tout = (uint8_t *)calloc(1, rowOut);\n\t\tfor (y = 0; y < (size_t)h; ++y)\n\t\t{\n\t\t\tconst uint8_t *src = in + rowIn * y;\n\t\t\tfor (x = 0; x < (size_t)w; ++x)\n\t\t\t{\n\t\t\t\tout[x * 3] = src[x * 4 + 2];\n\t\t\t\tout[x * 3 + 1] = src[x * 4 + 1];\n\t\t\t\tout[x * 3 + 2] = src[x * 4];\n\t\t\t}\n\t\t\tfwrite(out, 1, rowOut, f);\n\t\t}\n\t\tfree(out);\n\t\tfclose(f);\n\t\tfprintf(stderr, "[gl] saved screenshot of the screen buffer: %s (%dx%d) in the game data folder\\n", name, w, h);\n\t}\n\tfree(in);\n\tglDbg("dumpScreenBmp");\n}\n#endif\nstatic BOOL checkShaderCompilation(GLuint shader)\n{\n\tGLint status = 0;'),
-            ('\tSDL_GL_SwapWindow(sdlWin);',
-             '#ifdef IOS_BUILD\n\tif (g_dbgSwaps == 12 || g_dbgSwaps == 36 || g_dbgSwaps == 80)\n\t{\n\t\tchar bmpName[64];\n\t\tsnprintf(bmpName, sizeof bmpName, "nfs2se_screen_%u.bmp", g_dbgSwaps);\n\t\tdumpScreenBmp(bmpName, (int)winWidth, (int)winHeight);\n\t}\n#endif\n#ifdef IOS_BUILD\n\t{\n\t\t/* CALIBRATION: bright blinking bars at the top and bottom of the real screen. If they are visible on the\n\t\t   device but the game picture is black -> presenting works. If they are NOT visible -> the GL view is not shown. */\n\t\tGLboolean sc = glIsEnabled(GL_SCISSOR_TEST), cm[4];\n\t\tGLint box[4];\n\t\tGLfloat cc[4];\n\t\tunsigned ph = (g_dbgSwaps / 15) & 1;\n\t\tglGetIntegerv(GL_SCISSOR_BOX, box);\n\t\tglGetFloatv(GL_COLOR_CLEAR_VALUE, cc);\n\t\tglGetBooleanv(GL_COLOR_WRITEMASK, cm);\n\t\tglColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);\n\t\tglEnable(GL_SCISSOR_TEST);\n\t\tglScissor(0, winHeight - 40, winWidth, 40);\n\t\tglClearColor(1.0f, ph ? 1.0f : 0.0f, ph ? 0.0f : 1.0f, 1.0f);\n\t\tglClear(GL_COLOR_BUFFER_BIT);\n\t\tglScissor(0, 0, winWidth, 40);\n\t\tglClearColor(0.0f, 1.0f, ph ? 1.0f : 0.0f, 1.0f);\n\t\tglClear(GL_COLOR_BUFFER_BIT);\n\t\tglClearColor(cc[0], cc[1], cc[2], cc[3]);\n\t\tglColorMask(cm[0], cm[1], cm[2], cm[3]);\n\t\tglScissor(box[0], box[1], box[2], box[3]);\n\t\tif (!sc)\n\t\t\tglDisable(GL_SCISSOR_TEST);\n\t\tif (g_dbgSwaps <= 3)\n\t\t\tfprintf(stderr, "[gl] present #%u: window flags=0x%x (shown=%d hidden=%d minimized=%d focus=%d) currentCtx==ours:%d currentWindow==ours:%d\\n",\n\t\t\t\tg_dbgSwaps, (unsigned)SDL_GetWindowFlags(sdlWin), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_SHOWN), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_HIDDEN),\n\t\t\t\t!!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_MINIMIZED), !!(SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_INPUT_FOCUS),\n\t\t\t\tSDL_GL_GetCurrentContext() == g_glCtx, SDL_GL_GetCurrentWindow() == sdlWin);\n\t}\n#endif\n#ifdef IOS_BUILD\n\tunsigned presentT0 = SDL_GetTicks();\n#endif\n\tSDL_GL_SwapWindow(sdlWin);\n#ifdef IOS_BUILD\n\tif (g_dbgSwaps <= 3)\n\t{\n\t\tconst char *err = SDL_GetError();\n\t\tfprintf(stderr, "[gl] SDL_GL_SwapWindow done in %ums, SDL error: \'%s\'\\n", SDL_GetTicks() - presentT0, err ? err : "");\n\t\tglDbg("SDL_GL_SwapWindow");\n\t}\n#endif'),
-          ])
           print("patches applied")
           PY
 
@@ -343,7 +289,6 @@ jobs:
         run: |
           cat > wrapper/src/IOSOverlay.m <<'EOF'
           #import <UIKit/UIKit.h>
-          #import <objc/runtime.h>
           #include <SDL2/SDL.h>
           #include <SDL2/SDL_syswm.h>
           #include <execinfo.h>
@@ -359,8 +304,6 @@ jobs:
           #include <stdint.h>
           #include <pthread.h>
           #include <dlfcn.h>
-          #include <mach/mach.h>
-          #include <stdlib.h>
 
           // ---- logging: Documents/nfs2se_data/nfs2se_log.txt (previous run -> nfs2se_log_prev.txt)
           extern void *main_game_thread;   // Game object of the main game thread (NFS2SE.cpp)
@@ -374,9 +317,6 @@ jobs:
           #define TR_N 8192
           typedef struct { void *fn; uint32_t esp, eax, depth; } TrEnt;
           static TrEnt g_tr[TR_N];
-          #define HIST_N 4096
-          typedef struct { void *fn; volatile uint32_t cnt; } HistEnt;
-          static HistEnt g_hist[HIST_N];
           static volatile uint32_t g_trPos;
           static int g_depth;
           __attribute__((no_instrument_function)) void __cyg_profile_func_enter(void *fn, void *cs) {
@@ -384,11 +324,6 @@ jobs:
             const uint32_t *w = (const uint32_t *)main_game_thread;
             TrEnt *e = &g_tr[g_trPos++ & (TR_N - 1)];
             e->fn = fn; e->esp = w ? w[5] : 0; e->eax = w ? w[1] : 0; e->depth = (uint32_t)g_depth++;
-            { uint32_t hh = (uint32_t)((((uintptr_t)fn >> 1) * 2654435761u) >> 20) & (HIST_N - 1);
-              for (int pr = 0; pr < 8; ++pr, hh = (hh + 1) & (HIST_N - 1)) {
-                if (g_hist[hh].fn == fn) { ++g_hist[hh].cnt; break; }
-                if (!g_hist[hh].fn) { g_hist[hh].fn = fn; g_hist[hh].cnt = 1; break; }
-              } }
           }
           __attribute__((no_instrument_function)) void __cyg_profile_func_exit(void *fn, void *cs) {
             if (!pthread_main_np()) return;
@@ -417,10 +352,8 @@ jobs:
           void (*iosSignal(int sig, void (*h)(int)))(int) {
             if (h == SIG_DFL || h == SIG_IGN || sig <= 0 || sig >= 32) return signal(sig, h);
             g_handlers[sig] = h;
-          static int altInit;
-          if (!altInit) { altInit = 1; stack_t ss; ss.ss_sp = malloc(131072); ss.ss_size = 131072; ss.ss_flags = 0; sigaltstack(&ss, NULL); }
-          struct sigaction sa; memset(&sa, 0, sizeof sa);
-          sa.sa_sigaction = sigTrampoline; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+            struct sigaction sa; memset(&sa, 0, sizeof sa);
+            sa.sa_sigaction = sigTrampoline; sa.sa_flags = SA_SIGINFO;
             sigemptyset(&sa.sa_mask);
             sigaction(sig, &sa, NULL);
             return NULL;
@@ -476,65 +409,6 @@ jobs:
             backtrace_symbols_fd(bt, n, fileno(stderr));
             fsync(fileno(stderr));
           }
-          static int g_exiting;
-          static char g_flagPath[1200];
-          void iosLogExit(const char *why) {
-            void *bt[32]; int n = backtrace(bt, 32);
-            g_exiting = 1;
-            fprintf(stderr, "\n*** EXIT: %s ***\n", why);
-            dumpTrace(150);
-            fflush(stderr);
-            backtrace_symbols_fd(bt, n, fileno(stderr));
-            fsync(fileno(stderr));
-          }
-          static void atExitLog(void) { if (!g_exiting) iosLogExit("exit() / atexit handler"); if (g_flagPath[0]) unlink(g_flagPath); }
-          extern unsigned g_iosSwapCount;
-          extern int g_iosGamePixels;
-          void iosDumpViews(const char *tag);
-          extern unsigned long g_iosGameHeapBytes, g_iosGameHeapPeak;
-          static void *heartbeat(void *arg) {
-            uint32_t last = 0, lastSwaps = 0; unsigned sec = 0;
-            for (;;) {
-              sleep(1); ++sec;
-              uint32_t now = g_trPos, swaps = g_iosSwapCount;
-              struct task_basic_info ti; mach_msg_type_number_t tc = TASK_BASIC_INFO_COUNT;
-              unsigned rss = 0, freeMB = 0;
-              if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&ti, &tc) == KERN_SUCCESS) rss = (unsigned)(ti.resident_size >> 20);
-              vm_statistics_data_t vm; mach_msg_type_number_t vc = HOST_VM_INFO_COUNT;
-              if (host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t)&vm, &vc) == KERN_SUCCESS) freeMB = (unsigned)(((unsigned long long)vm.free_count * 4096ull) >> 20);
-              unsigned fp = 0; { task_vm_info_data_t vi; memset(&vi, 0, sizeof vi); mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
-                if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vcnt) == KERN_SUCCESS) fp = (unsigned)(vi.phys_footprint >> 20); }
-              const char *nm = "?"; unsigned dep = 0; Dl_info di;
-              if (now) { TrEnt *e = &g_tr[(now - 1) & (TR_N - 1)]; dep = e->depth; if (dladdr(e->fn, &di) && di.dli_sname) nm = di.dli_sname; }
-              fprintf(stderr, "[hb] t=%us calls=%u rss=%uMB footprint=%uMB gameheap=%luMB(peak %luMB) free=%uMB fps=%u picture=%s last=%s d=%u%s\n", sec, now, rss, fp, g_iosGameHeapBytes >> 20, g_iosGameHeapPeak >> 20, freeMB, swaps - lastSwaps,
-                      g_iosGamePixels ? "visible" : "BLACK", nm, dep, now == last ? " (NO PROGRESS)" : "");
-              // hot functions of the last second (game code + Win32 wrappers)
-              {
-                char line[900]; int len = 0;
-                for (int k = 0; k < 8; ++k) {
-                  int best = -1; uint32_t bc = 0;
-                  for (int i = 0; i < HIST_N; ++i) if (g_hist[i].fn && g_hist[i].cnt > bc) { bc = g_hist[i].cnt; best = i; }
-                  if (best < 0) break;
-                  const char *hn = "?"; if (dladdr(g_hist[best].fn, &di) && di.dli_sname) hn = di.dli_sname;
-                  len += snprintf(line + len, sizeof line - len, " %s=%u", hn, bc);
-                  g_hist[best].cnt = 0;
-                  if (len > 780) break;
-                }
-                for (int i = 0; i < HIST_N; ++i) g_hist[i].cnt = 0;
-                fprintf(stderr, "[hot]%s\n", line);
-              }
-              if (sec == 2 || sec == 5 || sec == 9) { int scs = (int)sec; dispatch_async(dispatch_get_main_queue(), ^{ char tag[24]; snprintf(tag, sizeof tag, "t=%ds", scs); iosDumpViews(tag); }); }
-              if (sec == 4 || sec == 6 || sec == 8 || (sec >= 9 && sec <= 14) || sec == 20) dumpTrace(40);
-              last = now; lastSwaps = swaps;
-            }
-            return NULL;
-          }
-          static int SDLCALL evWatch(void *ud, SDL_Event *e) {
-            if (e->type == SDL_QUIT) fprintf(stderr, "[evt] SDL_QUIT\n");
-            else if (e->type >= SDL_APP_TERMINATING && e->type <= SDL_APP_DIDENTERFOREGROUND) fprintf(stderr, "[evt] SDL_APP event %d (1=terminating 2=lowmem 3/4=bg 5/6=fg)\n", (int)e->type - SDL_APP_TERMINATING + 1);
-            else if (e->type == SDL_WINDOWEVENT && e->window.event != SDL_WINDOWEVENT_EXPOSED) fprintf(stderr, "[evt] window event %d\n", (int)e->window.event);
-            return 1;
-          }
           static void crashHandler(int sig) {
             iosLogBacktrace(sig);
             signal(sig, SIG_DFL);
@@ -580,16 +454,11 @@ jobs:
                                   "text.ita", "text.spa", "text.swe", "nfs2se.conf.template", "nfs2se.conf"};
             for (size_t i = 0; i < sizeof(need)/sizeof(need[0]); ++i) logPath(dir, need[i]);
             NSSetUncaughtExceptionHandler(&uncaughtHandler);
-            int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS, SIGQUIT, SIGXCPU, SIGHUP};
+            int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
             for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) iosSignal(sigs[i], crashHandler);
             SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
             SDL_LogSetOutputFunction(sdlLogOut, NULL);
-            { snprintf(g_flagPath, sizeof g_flagPath, "%s/nfs2se_running.flag", dir);
-              if (access(g_flagPath, F_OK) == 0) fprintf(stderr, "[prev] PREVIOUS RUN DID NOT EXIT CLEANLY (crash without log, or killed by iOS). See nfs2se_log_prev.txt\n");
-              FILE *ff = fopen(g_flagPath, "w"); if (ff) fclose(ff); }
-            atexit(atExitLog);
-          { pthread_t th; if (!pthread_create(&th, NULL, heartbeat, NULL)) pthread_detach(th); }
-          fprintf(stderr, "log init ok\n");
+            fprintf(stderr, "log init ok\n");
           }
 
 
@@ -643,31 +512,7 @@ jobs:
           }
           @end
 
-          static void dumpView(UIView *v, int depth) {
-            char pad[32]; int pn = depth * 2; if (pn > 30) pn = 30; memset(pad, ' ', pn); pad[pn] = 0;
-            CGFloat rr = 0, gg = 0, bb = 0, aa = 0; [v.backgroundColor getRed:&rr green:&gg blue:&bb alpha:&aa];
-            fprintf(stderr, "[ui] %s%s frame=%.0f,%.0f %.0fx%.0f hidden=%d alpha=%.2f opaque=%d bg=%.2f,%.2f,%.2f,%.2f scale=%.1f touch=%d\n", pad, class_getName([v class]),
-                    v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, v.hidden, v.alpha, v.opaque, rr, gg, bb, aa, v.contentScaleFactor, v.userInteractionEnabled);
-            Class eagl = NSClassFromString(@"CAEAGLLayer");
-            if (eagl && [v.layer isKindOfClass:eagl])
-              fprintf(stderr, "[ui] %s  CAEAGLLayer opaque=%d hidden=%d drawableProperties=%s\n", pad, v.layer.opaque, v.layer.hidden, [[[v.layer valueForKey:@"drawableProperties"] description] UTF8String]);
-            if (depth < 5) for (UIView *sub in v.subviews) dumpView(sub, depth + 1);
-          }
-          void iosDumpViews(const char *tag) {
-            UIApplication *app = [UIApplication sharedApplication];
-            fprintf(stderr, "[ui] ---- view hierarchy (%s) ---- screen=%.0fx%.0f scale=%.1f appState=%d(0 active,1 inactive,2 bg) windows=%lu\n", tag,
-                    [UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height, [UIScreen mainScreen].scale, (int)app.applicationState, (unsigned long)app.windows.count);
-            for (UIWindow *w in app.windows) {
-              fprintf(stderr, "[ui] window %s level=%.0f key=%d rootVC=%s\n", class_getName([w class]), (double)w.windowLevel, (int)w.isKeyWindow, w.rootViewController ? class_getName([w.rootViewController class]) : "none");
-              dumpView(w, 1);
-            }
-          }
           void iosOverlayInstall(SDL_Window *win) {
-            SDL_AddEventWatch(evWatch, NULL);
-            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
-              usingBlock:^(NSNotification *n) { fprintf(stderr, "[mem] iOS MEMORY WARNING\n"); }];
-            { NSArray *names = @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification, UIApplicationWillTerminateNotification, UIApplicationDidBecomeActiveNotification];
-              for (NSString *nm in names) [[NSNotificationCenter defaultCenter] addObserverForName:nm object:nil queue:nil usingBlock:^(NSNotification *n) { fprintf(stderr, "[app] %s\n", [n.name UTF8String]); }]; }
             SDL_SysWMinfo info; SDL_VERSION(&info.version);
             if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_UIKIT) return;
             UIWindow *w = info.info.uikit.window;
@@ -696,7 +541,6 @@ jobs:
             [t setTitle:@"PAD" forState:UIControlStateNormal]; t.titleLabel.font = [UIFont boldSystemFontOfSize:11];
             [t addTarget:[NFSToggle class] action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
             [root addSubview:t];
-            iosDumpViews("install");
           }
           EOF
 
@@ -780,8 +624,7 @@ jobs:
             -include $GITHUB_WORKSPACE/compat/ios_compat.h -c Cpp/NFS2SE.cpp -o $OUT/NFS2SE.o
           for f in DInput EAcsnd FetchTrackRecords Glide2x Kernel32 Timer User32 WinMM Wrapper Wsock32; do
             echo "== C $f"
-            XT="$TRACEFLAGS"; [ "$f" = Glide2x ] && XT=""
-            clang $T $XT -std=gnu11 -DGLES2 -DNFS_CPP -DIOS_BUILD \
+            clang $T -std=gnu11 -DGLES2 -DNFS_CPP -DIOS_BUILD \
               -Wno-incompatible-function-pointer-types -Wno-incompatible-pointer-types -Wno-int-conversion \
               -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast \
               -c $f.c -o $OUT/$f.o

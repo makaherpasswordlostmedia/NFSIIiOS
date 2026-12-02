@@ -152,12 +152,16 @@ jobs:
           patch("Glide2x/OpenGL2.c", [
             ('const char g_vShaderSrc[] =',
              '#ifdef IOS_BUILD\n# include <SDL2/SDL_syswm.h>\nextern SDL_Window *sdlWin;\n'
-             'static GLuint iosDefaultFramebuffer(void)\n{\n\tstatic GLuint fb;\n\tstatic int got;\n'
-             '\tif (!got)\n\t{\n\t\tSDL_SysWMinfo i;\n\t\tSDL_VERSION(&i.version);\n'
-             '\t\tif (SDL_GetWindowWMInfo(sdlWin, &i))\n\t\t\tfb = i.info.uikit.framebuffer;\n\t\tgot = 1;\n\t}\n\treturn fb;\n}\n'
+             'static GLuint iosDefaultFramebuffer(void)\n{\n\tGLuint fb = 0;\n'
+             '\tSDL_SysWMinfo i;\n\tSDL_VERSION(&i.version);\n'
+             '\tif (SDL_GetWindowWMInfo(sdlWin, &i))\n\t\tfb = i.info.uikit.framebuffer;\n\treturn fb;\n}\n'
              '# define DEFAULT_FB iosDefaultFramebuffer()\n#else\n# define DEFAULT_FB 0\n#endif\n\n'
              'const char g_vShaderSrc[] ='),
             ('glBindFramebuffer(GL_FRAMEBUFFER, 0);', 'glBindFramebuffer(GL_FRAMEBUFFER, DEFAULT_FB);'),
+          ])
+          # iOS keeps the GL context alive: never recreate it on "enter foreground" (fires at launch too)
+          patch("User32.c", [
+            ('needRecreateGl = true;', '#ifndef IOS_BUILD\n\t\t\t\t\t\tneedRecreateGl = true;\n#endif'),
           ])
           patch("Wrapper.c", [
             ('#include <SDL2/SDL.h>',
@@ -282,6 +286,270 @@ jobs:
              'OVERLAPPED *overlapped)\n{\n\tif (!file || (intptr_t)file == -1)\n\t{\n\t\tfprintf(stderr, "[io] ReadFile on INVALID handle %p\\n", (void *)file);\n\t\tif (numberOfBytesRead)\n\t\t\t*numberOfBytesRead = 0;\n\t\treturn false;\n\t}\n\tif (file->async)\n\t{\n\t\tif (overlapped && overlapped->hEvent)\n\t\t{\n\t\t\tSDL_LockMutex(file->mutex);'),
             ('\tif (!handle)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)',
              '\tif (!handle || (intptr_t)handle == -1)\n\t\treturn false;\n\tswitch (*(HandleType *)handle)'),
+          ])
+          # ---- extended iOS diagnostics (logging only, no behaviour change) ----
+          def pre(a, c): return (a, c + a)
+          def post(a, c): return (a, a + c)
+
+          for _f, _inc in (("Kernel32.c", '#include "Kernel32.h"'), ("User32.c", '#include "User32.h"'), ("EAcsnd.c", '#include "Wrapper.h"')):
+              patch(_f, [post(_inc, "\n#include <stdio.h>\nextern volatile unsigned g_diag[16];")])
+          patch("Timer.c", [post('#include "Wrapper.h"', "\n#include <stdio.h>"),
+                            post('timerID = SDL_AddTimer(1, timerCallback, NULL);', r"""
+          	fprintf(stderr, "[tmr] startTimer id=%d\n", (int)timerID);""")])
+
+          DUMP = r"""/* ---- iOS diagnostics: framebuffer probes and BMP dumps ---- */
+          static int iosProbe(GLuint fb, int w, int h, unsigned *center)
+          {
+          	GLint prev = 0;
+          	int n = 0, i, j;
+          	unsigned char p[4];
+          	*center = 0;
+          	if (w <= 0 || h <= 0)
+          		return -1;
+          	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+          	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+          	for (j = 1; j <= 4; ++j)
+          		for (i = 1; i <= 4; ++i)
+          		{
+          			p[0] = p[1] = p[2] = p[3] = 0;
+          			glReadPixels(w * i / 5, h * j / 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+          			if (p[0] | p[1] | p[2])
+          				++n;
+          			if (i == 3 && j == 3)
+          				*center = (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
+          		}
+          	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+          	return n;
+          }
+          static void iosDumpFb(GLuint fb, int w, int h, const char *name)
+          {
+          	GLint prev = 0;
+          	unsigned char *px, *row;
+          	unsigned stride, fsz;
+          	int x, y;
+          	FILE *f;
+          	if (w <= 0 || h <= 0)
+          		return;
+          	px = (unsigned char *)malloc((size_t)w * h * 4);
+          	if (!px)
+          		return;
+          	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+          	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+          	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+          	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+          	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+          	stride = ((unsigned)w * 3 + 3) & ~3u;
+          	fsz = 54 + stride * h;
+          	f = fopen(name, "wb");
+          	if (f)
+          	{
+          		unsigned char hdr[54];
+          		memset(hdr, 0, sizeof hdr);
+          		hdr[0] = 'B'; hdr[1] = 'M';
+          		memcpy(hdr + 2, &fsz, 4);
+          		hdr[10] = 54; hdr[14] = 40;
+          		memcpy(hdr + 18, &w, 4);
+          		memcpy(hdr + 22, &h, 4);
+          		hdr[26] = 1; hdr[28] = 24;
+          		fwrite(hdr, 1, 54, f);
+          		row = (unsigned char *)calloc(1, stride);
+          		for (y = 0; y < h; ++y)
+          		{
+          			const unsigned char *s = px + (size_t)y * w * 4;
+          			for (x = 0; x < w; ++x)
+          			{
+          				row[x * 3 + 0] = s[x * 4 + 2];
+          				row[x * 3 + 1] = s[x * 4 + 1];
+          				row[x * 3 + 2] = s[x * 4 + 0];
+          			}
+          			fwrite(row, 1, stride, f);
+          		}
+          		free(row);
+          		fclose(f);
+          		fprintf(stderr, "[gl] dumped %s (%dx%d from fb %u)\n", name, w, h, (unsigned)fb);
+          	}
+          	free(px);
+          }
+
+          """
+
+          CTXLOG = r"""#ifdef IOS_BUILD
+          	{
+          		GLint fbo = -1, rb = -1, mt = 0;
+          		int dw = 0, dh = 0, ww = 0, wh = 0, cr = 0, cg = 0, cb = 0, cd = 0, cs = 0;
+          		const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+          		GLuint dfb;
+          		GLenum st;
+          		fprintf(stderr, "[gl] VENDOR='%s' RENDERER='%s' VERSION='%s' GLSL='%s'\n",
+          			(const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER),
+          			(const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+          		fprintf(stderr, "[gl] ext: depth24=%d depth_texture=%d npot=%d rgb8_rgba8=%d\n",
+          			ext && strstr(ext, "GL_OES_depth24") != NULL, ext && strstr(ext, "GL_OES_depth_texture") != NULL,
+          			ext && strstr(ext, "GL_OES_texture_npot") != NULL, ext && strstr(ext, "GL_OES_rgb8_rgba8") != NULL);
+          		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+          		glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb);
+          		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
+          		SDL_GL_GetDrawableSize(sdlWin, &dw, &dh);
+          		SDL_GetWindowSize(sdlWin, &ww, &wh);
+          		SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &cr);
+          		SDL_GL_GetAttribute(SDL_GL_GREEN_SIZE, &cg);
+          		SDL_GL_GetAttribute(SDL_GL_BLUE_SIZE, &cb);
+          		SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &cd);
+          		SDL_GL_GetAttribute(SDL_GL_STENCIL_SIZE, &cs);
+          		dfb = iosDefaultFramebuffer();
+          		glBindFramebuffer(GL_FRAMEBUFFER, dfb);
+          		st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+          		fprintf(stderr, "[gl] ctx: boundFBO=%d boundRB=%d SDL-defaultFB=%u (status=0x%x, 0x8cd5=complete) maxTex=%d window=%dx%d drawable=%dx%d rgb=%d%d%d depth=%d stencil=%d driver=%s winflags=0x%x glerr=0x%x\n",
+          			(int)fbo, (int)rb, (unsigned)dfb, (unsigned)st, (int)mt, ww, wh, dw, dh, cr, cg, cb, cd, cs,
+          			SDL_GetCurrentVideoDriver(), (unsigned)SDL_GetWindowFlags(sdlWin), (unsigned)glGetError());
+          		glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fbo);
+          	}
+          #endif
+          	"""
+
+          SHLOG = r"""#ifdef IOS_BUILD
+          	fprintf(stderr, "[gl] shaders OK: game prog=%u pos=%d tex=%d col=%d fog=%d uMatrix=%d uTexEn=%d uFogEn=%d uFogCol=%d | disp prog=%u pos=%d tex=%d gamma=%d (-1 = missing!)\n",
+          		(unsigned)g_shaderProgram, (int)g_aPositionLoc, (int)g_aTexCoordLoc, (int)g_aColorLoc, (int)g_aFogLoc,
+          		(int)g_uMatrixLoc, (int)g_uTextureEnabledLoc, (int)g_uFogEnabledLoc, (int)g_uFogColorLoc,
+          		(unsigned)g_shaderProgramDisp, (int)g_aPositionLocDisp, (int)g_aTexCoordLocDisp, (int)g_uGammaLocDisp);
+          #endif
+          """
+
+          SWAP_PRE = r"""	++g_diag[0];
+          	g_diag[15] = 1;
+          	int ios_log = (g_diag[0] <= 60 || g_diag[0] % 120 == 0);
+          	int ios_gw = g_framebufferHeight * 4 / 3, ios_gh = g_framebufferHeight;
+          	unsigned ios_c1 = 0;
+          	int ios_n1 = ios_log ? iosProbe(g_framebuffer, ios_gw, ios_gh, &ios_c1) : -1;
+          	if (g_diag[0] == 30 || g_diag[0] == 150)
+          		iosDumpFb(g_framebuffer, ios_gw, ios_gh, g_diag[0] == 30 ? "nfs2se_dbg_game_30.bmp" : "nfs2se_dbg_game_150.bmp");
+          	"""
+
+          SWAP_POST = r"""	{
+          		GLuint ios_dfb = iosDefaultFramebuffer();
+          		if (ios_log || g_diag[0] == 30 || g_diag[0] == 150)
+          		{
+          			static unsigned lastTris, lastClears;
+          			GLenum ge = glGetError();
+          			GLint bound = -1;
+          			unsigned c2 = 0;
+          			int n2 = -1;
+          			glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+          			if (ios_log)
+          				n2 = iosProbe(ios_dfb, winWidth, winHeight, &c2);
+          			if (ios_log)
+          				fprintf(stderr, "[gl] swap %u: gameFB nonblack=%d/16 center=%08x | screenFB(%u, bound=%d) nonblack=%d/16 center=%08x | glErr=0x%x win=%dx%d fbH=%d tris(+%u) clears(+%u) texdl=%u lfb=%u vp=%d,%d,%d,%d\n",
+          					g_diag[0], ios_n1, ios_c1, (unsigned)ios_dfb, (int)bound, n2, c2, (unsigned)ge, winWidth, winHeight, g_framebufferHeight,
+          					g_diag[1] - lastTris, g_diag[2] - lastClears, g_diag[3], g_diag[4],
+          					viewportSize[0], viewportSize[1], viewportSize[2], viewportSize[3]);
+          			lastTris = g_diag[1];
+          			lastClears = g_diag[2];
+          			if (g_diag[0] == 30 || g_diag[0] == 150)
+          				iosDumpFb(ios_dfb, winWidth, winHeight, g_diag[0] == 30 ? "nfs2se_dbg_screen_30.bmp" : "nfs2se_dbg_screen_150.bmp");
+          			if (g_diag[0] == 3 || g_diag[0] == 60)
+          				iosLogViewTree(g_diag[0] == 3 ? "swap 3" : "swap 60");
+          		}
+          	}
+          	"""
+
+          patch("Glide2x/OpenGL2.c", [
+              post('#include "../Glide2x.h"', "\nextern volatile unsigned g_diag[16];\nextern float dpr;\nextern void iosLogViewTree(const char *when);"),
+              pre('#define MaxTriangles 0x000400', DUMP),
+              ('glDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);', r"""g_diag[1] += g_trianglesCount;
+          	glDrawArrays(GL_TRIANGLES, 0, g_trianglesCount * 3);
+          	if (g_diag[1] < 30000)
+          	{
+          		static int nerr;
+          		GLenum e = glGetError();
+          		if (e && nerr++ < 20)
+          			fprintf(stderr, "[gl] glDrawArrays error 0x%x (tris=%u)\n", (unsigned)e, g_trianglesCount);
+          	}"""),
+              post('glClearColor(r, g, b, a);', r"""
+          	if (++g_diag[2] <= 12)
+          		fprintf(stderr, "[gl] grBufferClear #%u color=%08x alpha=%u depth=%u\n", g_diag[2], (unsigned)color, (unsigned)alpha, (unsigned)depth);"""),
+              post('ti->size = 256 >> info->largeLod;', r"""
+          	if (++g_diag[3] <= 12)
+          		fprintf(stderr, "[gl] grTexDownloadMipMap #%u addr=0x%x fmt=%d size=%u\n", g_diag[3], (unsigned)startAddress, (int)ti->fmt, (unsigned)ti->size);"""),
+              post('memset(info, 0, sizeof(GrLfbInfo_t));', r"""
+          	if (++g_diag[4] <= 20)
+          		fprintf(stderr, "[gl] grLfbLock #%u type=%d buffer=%d writeMode=%d origin=%d pipeline=%d\n", g_diag[4], (int)type, (int)buffer, (int)writeMode, (int)origin, (int)pixelPipeline);"""),
+              pre('glDepthFunc(GL_LEQUAL);\n\n\tif (!loadShaders())', CTXLOG),
+              ('\treturn true;\n}\n\nstatic void destroyFrameBuffer()', SHLOG + '\treturn true;\n}\n\nstatic void destroyFrameBuffer()'),
+              pre('framebufferError = true;', r"""fprintf(stderr, "[gl] FBO INCOMPLETE status=0x%x size=%dx%d\n", (unsigned)glCheckFramebufferStatus(GL_FRAMEBUFFER), w, h);
+          		"""),
+              post('g_framebufferHeight = shorterEdge;', r"""
+          	fprintf(stderr, "[gl] createFrameBuffer: %dx%d fb=%u tex=%u depthRB=%u fixed=%d win=%dx%d initial=%dx%d\n",
+          		w, h, (unsigned)g_framebuffer, (unsigned)g_framebufferTexture, (unsigned)g_framebufferDepth, (int)fixedFramebufferSize,
+          		(int)winWidth, (int)winHeight, (int)initialWinWidth, (int)initialWinHeight);"""),
+              pre('clearUnusedArea(xOffset, yOffset, visibleWidth, visibleHeight);', SWAP_PRE),
+              ('SDL_GL_SwapWindow(sdlWin);\n\n\tif (needRecreateGl)', SWAP_POST + 'SDL_GL_SwapWindow(sdlWin);\n\tg_diag[15] = 2;\n\n\tif (needRecreateGl)'),
+              pre('grClipWindow(0, 0, 640, 480);\n\n\treturn true;', r"""fprintf(stderr, "[gl] grSstWinOpen done: win=%dx%d dpr=%.2f res=%d refresh=%d colorFmt=%d origin=%d nCol=%d nAux=%d hWnd=0x%x\n",
+          		(int)winWidth, (int)winHeight, dpr, (int)screen_resolution, (int)refresh_rate, (int)color_format, (int)origin_location, nColBuffers, nAuxBuffers, (unsigned)hWnd);
+          	iosLogViewTree("after grSstWinOpen");
+          	"""),
+              post('REALIGN STDCALL void grGlideShutdown(void)\n{', r"""
+          	fprintf(stderr, "[gl] grGlideShutdown\n");"""),
+              post('REALIGN STDCALL void grSstWinClose(void)\n{', r"""
+          	fprintf(stderr, "[gl] grSstWinClose\n");"""),
+          ])
+
+          patch("User32.c", [
+              pre('memset(msg, 0, sizeof(MSG));\n\tdo\n\t{', "g_diag[5]++;\n\tg_diag[15] = 5;\n\t"),
+              post('if (SDL_WaitEventTimeout(&event, 1))\n\t\t{', r"""
+          				{
+          					static int ne;
+          					if (event.type == SDL_WINDOWEVENT)
+          						fprintf(stderr, "[evt] SDL_WINDOWEVENT id=%d data1=%d data2=%d\n", event.window.event, event.window.data1, event.window.data2);
+          					else if (event.type != SDL_FINGERMOTION && event.type != SDL_FINGERDOWN && event.type != SDL_FINGERUP && ne++ < 120)
+          						fprintf(stderr, "[evt] type=0x%x\n", event.type);
+          				}"""),
+          ])
+
+          patch("Kernel32.c", [
+              ('*numberOfBytesRead = read(file->fd, buffer, numberOfBytesToRead);\n\treturn *numberOfBytesRead == numberOfBytesToRead;', r"""*numberOfBytesRead = read(file->fd, buffer, numberOfBytesToRead);
+          	{
+          		static int nr;
+          		g_diag[6]++;
+          		g_diag[15] = 6;
+          		if (*numberOfBytesRead != numberOfBytesToRead || nr++ < 30)
+          			fprintf(stderr, "[io] ReadFile fd=%d want=%u got=%d errno=%d\n", file->fd, (unsigned)numberOfBytesToRead, (int)*numberOfBytesRead, errno);
+          	}
+          	return *numberOfBytesRead == numberOfBytesToRead;"""),
+              post('uint32_t size = GetFileSize_wrap((File *)fMapping, NULL);', r"""
+          	g_diag[7]++;
+          	fprintf(stderr, "[io] MapViewOfFile fd=%d size=%u\n", fMapping->fd, (unsigned)size);"""),
+              pre('thread->sem = SDL_CreateSemaphore(', r"""g_diag[8]++;
+          	fprintf(stderr, "[thr] CreateThread #%u fn=%p arg=%p flags=0x%x stack=%u\n", g_diag[8], (void *)startAddress, (void *)parameter, (unsigned)creationFlags, (unsigned)stackSize);
+          	"""),
+              post('REALIGN STDCALL uint32_t ResumeThread_wrap(Thread *thread)\n{', r"""
+          	fprintf(stderr, "[thr] ResumeThread %p\n", (void *)thread);"""),
+              post('SDL_DestroySemaphore(thread->sem);', r"""
+          	fprintf(stderr, "[thr] thread %p running\n", (void *)thread);"""),
+              pre('for (;;)\n\t{\n\t\tfor (i = 0; i != count; ++i)', "g_diag[15] = 7;\n\t"),
+              pre('if (SDL_CondWait(event_cond, event_mutex) == -1)', "g_diag[12]++;\n\t\t\t"),
+          ])
+
+          patch("EAcsnd.c", [
+              post('static void audioCallback(void *userdata, uint8_t *stream, int32_t len)\n{', "\n\tg_diag[9]++;"),
+              pre('canGetSamples = true;', r"""fprintf(stderr, "[snd] iSNDdirectstart: device=%u freq=%d fmt=0x%x ch=%d samples=%d softBuffer=%d interp=%d err='%s'\n",
+          		(unsigned)audioDevice, (int)audioSpecOut.freq, (unsigned)audioSpecOut.format, (int)audioSpecOut.channels, (int)audioSpecOut.samples,
+          		buffer != NULL, (int)linearSoundInterpolation, audioDevice ? "" : SDL_GetError());
+          	"""),
+          ])
+
+          patch("Wrapper.c", [
+              post('SDL_GetWindowSize(sdlWin, &winWidth, &winHeight);', r"""
+          	{
+          		SDL_Rect r = {0, 0, 0, 0};
+          		int dw = 0, dh = 0;
+          		SDL_GetDisplayBounds(0, &r);
+          		SDL_GL_GetDrawableSize(sdlWin, &dw, &dh);
+          		fprintf(stderr, "[win] created: size=%dx%d drawable=%dx%d display=%dx%d requested=%dx%d flags=0x%x requestedFlags=0x%x driver=%s\n",
+          			winWidth, winHeight, dw, dh, r.w, r.h, initialWinWidth, initialWinHeight, (unsigned)SDL_GetWindowFlags(sdlWin), (unsigned)windowFlags, SDL_GetCurrentVideoDriver());
+          	}"""),
+              pre('#ifndef OPENGL1X\n# ifdef GLES2\n\tSDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK', r"""fprintf(stderr, "[cfg] fullscreen=%d vsync=%d keepAspect=%d fixedFB=%d linearTex=%d window=%dx%d oneCPU=%d\n",
+          		(int)startInFullScreen, (int)vSync, (int)keepAspectRatio, (int)fixedFramebufferSize, (int)linearFiltering, (int)initialWinWidth, (int)initialWinHeight, (int)useOnlyOneCPU);
+          """),
           ])
           print("patches applied")
           PY
@@ -429,6 +697,52 @@ jobs:
             if (stat(p, &st) == 0) fprintf(stderr, "  [ok]      %s%s\n", name, S_ISDIR(st.st_mode) ? "/" : "");
             else                   fprintf(stderr, "  [MISSING] %s\n", name);
           }
+          // ---- diagnostics: counters, heartbeat/stall detector, UIKit view tree
+          // g_diag: 0 swaps,1 tris,2 clears,3 texdl,4 lfb,5 getmsg,6 readfile,7 mapview,8 threads,9 audiocb,12 waits entered,13 wait loops,15 last marker
+          volatile unsigned g_diag[16];
+          static void dumpView(UIView *v, int depth) {
+            char ind[32]; int n = depth * 2; if (n > 30) n = 30;
+            memset(ind, ' ', n); ind[n] = 0;
+            fprintf(stderr, "[ui] %s%s frame=%.0f,%.0f %.0fx%.0f scale=%.1f hidden=%d alpha=%.2f opaque=%d layer=%s bg=%s\n", ind,
+                    object_getClassName(v), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
+                    v.contentScaleFactor, (int)v.hidden, v.alpha, (int)v.opaque, object_getClassName(v.layer),
+                    v.backgroundColor ? [[v.backgroundColor description] UTF8String] : "nil");
+            if (depth < 3) for (UIView *s in v.subviews) dumpView(s, depth + 1);
+          }
+          void iosLogViewTree(const char *when) {
+            UIApplication *app = [UIApplication sharedApplication];
+            UIWindow *w = app.keyWindow;
+            fprintf(stderr, "[ui] ---- view tree (%s): keyWindow=%p screen=%.0fx%.0f scale=%.1f statusBarOrientation=%d appState=%d rootVC=%s\n", when,
+                    (__bridge void *)w, [UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height,
+                    [UIScreen mainScreen].scale, (int)app.statusBarOrientation, (int)app.applicationState,
+                    w.rootViewController ? object_getClassName(w.rootViewController) : "nil");
+            if (w) dumpView(w, 0);
+          }
+          static void *heartbeatThread(void *arg) {
+            unsigned prev[16]; memset(prev, 0, sizeof prev);
+            int stall = 0, noSwap = 0, since = 0;
+            for (;;) {
+              sleep(1);
+              ++since;
+              unsigned c[16]; for (int i = 0; i < 16; ++i) c[i] = g_diag[i];
+              if (since <= 120 || since % 5 == 0)
+                fprintf(stderr, "[hb] t=%ds swaps=%u(+%u) tris=%u(+%u) clears=%u texdl=%u lfb=%u msgpump=%u(+%u) reads=%u maps=%u threads=%u audioCb=%u(+%u) waitsEntered=%u(+%u) waitLoops=%u(+%u) last=%u appState=%d\n",
+                        since, c[0], c[0]-prev[0], c[1], c[1]-prev[1], c[2], c[3], c[4], c[5], c[5]-prev[5], c[6], c[7], c[8],
+                        c[9], c[9]-prev[9], c[12], c[12]-prev[12], c[13], c[13]-prev[13], c[15], -1);
+              stall = (c[0] == prev[0] && c[5] == prev[5]) ? stall + 1 : 0;
+              noSwap = (c[0] == prev[0]) ? noSwap + 1 : 0;
+              if (stall == 3 || (stall > 3 && stall % 20 == 0)) {
+                fprintf(stderr, "[hb] *** STALL %ds: no frames and message pump not running. last marker=%u (1=in swap,2=after swap,5=GetMessage,6=ReadFile,7=WaitForMultipleObjects). waitsEntered=%u waitLoops=%u. Recent game calls follow:\n", stall, c[15], c[12], c[13]);
+                dumpTrace(80);
+              } else if (noSwap == 10 || (noSwap > 10 && noSwap % 30 == 0)) {
+                fprintf(stderr, "[hb] *** NO FRAMES for %ds (message pump alive, msgpump +%u). Recent game calls follow:\n", noSwap, c[5]-prev[5]);
+                dumpTrace(60);
+              }
+              memcpy(prev, c, sizeof prev);
+            }
+            return NULL;
+          }
+
           void iosLogInit(void) {
             const char *home = getenv("HOME");
             if (!home) return;
@@ -459,6 +773,8 @@ jobs:
             for (size_t i = 0; i < sizeof(sigs)/sizeof(sigs[0]); ++i) iosSignal(sigs[i], crashHandler);
             SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
             SDL_LogSetOutputFunction(sdlLogOut, NULL);
+            { pthread_t hb; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&hb, &at, heartbeatThread, NULL)) fprintf(stderr, "heartbeat thread failed\n"); }
             fprintf(stderr, "log init ok\n");
           }
 
@@ -515,7 +831,10 @@ jobs:
 
           void iosOverlayInstall(SDL_Window *win) {
             SDL_SysWMinfo info; SDL_VERSION(&info.version);
-            if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_UIKIT) return;
+            if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_UIKIT) {
+              fprintf(stderr, "[ui] overlay NOT installed: WMInfo failed or subsystem=%d (%s)\n", (int)info.subsystem, SDL_GetError());
+              return;
+            }
             UIWindow *w = info.info.uikit.window;
             UIView *root = w.rootViewController ? w.rootViewController.view : w;
             CGRect r = root.bounds;
@@ -542,6 +861,7 @@ jobs:
             [t setTitle:@"PAD" forState:UIControlStateNormal]; t.titleLabel.font = [UIFont boldSystemFontOfSize:11];
             [t addTarget:[NFSToggle class] action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
             [root addSubview:t];
+            iosLogViewTree("after overlay install");
           }
           EOF
 

@@ -170,6 +170,7 @@ jobs:
              'fprintf(stderr, "Application closed with a signal: %d\\n", sig);\n#ifdef IOS_BUILD\n\t\t{\n\t\t\textern void iosLogBacktrace(int sig);\n\t\t\tiosLogBacktrace(sig);\n\t\t}\n#endif\n\t\tfflush(stderr);'),
           ])
           HELPER = r'''#ifdef IOS_BUILD
+          #include <errno.h>
           #include <dirent.h>
           /* The iOS file system is case-sensitive, the game uses Windows (case-insensitive) names.
              iosFixCase() rewrites "path" in place so every component matches the real on-disk spelling,

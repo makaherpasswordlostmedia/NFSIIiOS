@@ -482,7 +482,7 @@ jobs:
           		w, h, (unsigned)g_framebuffer, (unsigned)g_framebufferTexture, (unsigned)g_framebufferDepth, (int)fixedFramebufferSize,
           		(int)winWidth, (int)winHeight, (int)initialWinWidth, (int)initialWinHeight);"""),
               pre('clearUnusedArea(xOffset, yOffset, visibleWidth, visibleHeight);', SWAP_PRE),
-              ('SDL_GL_SwapWindow(sdlWin);\n\n\tif (needRecreateGl)', SWAP_POST + 'SDL_GL_SwapWindow(sdlWin);\n\tg_diag[15] = 2;\n\n\tif (needRecreateGl)'),
+              ('SDL_GL_SwapWindow(sdlWin);\n\n\tif (needRecreateGl)', SWAP_POST + 'SDL_GL_SwapWindow(sdlWin);\n\tg_diag[15] = 2;\n\t{ extern void iosPumpRunLoop(void); iosPumpRunLoop(); }\n\n\tif (needRecreateGl)'),
               pre('grClipWindow(0, 0, 640, 480);\n\n\treturn true;', r"""fprintf(stderr, "[gl] grSstWinOpen done: win=%dx%d dpr=%.2f res=%d refresh=%d colorFmt=%d origin=%d nCol=%d nAux=%d hWnd=0x%x\n",
           		(int)winWidth, (int)winHeight, dpr, (int)screen_resolution, (int)refresh_rate, (int)color_format, (int)origin_location, nColBuffers, nAuxBuffers, (unsigned)hWnd);
           	iosLogViewTree("after grSstWinOpen");
@@ -741,6 +741,18 @@ jobs:
               memcpy(prev, c, sizeof prev);
             }
             return NULL;
+          }
+
+          // iOS only shows a GL frame after the main thread returns to its run loop (Core Animation commits there).
+          // The game never does that, so SDL_GL_SwapWindow rendered fine but the screen stayed black. Spin the loop each frame.
+          void iosPumpRunLoop(void) {
+            static int logged;
+            if (!pthread_main_np()) {
+              if (logged++ < 3) fprintf(stderr, "[pump] swap is NOT on the main thread: run loop cannot be pumped here\n");
+              return;
+            }
+            if (logged++ < 3) fprintf(stderr, "[pump] run loop pumped from main thread on swap\n");
+            while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.000002, TRUE) == kCFRunLoopRunHandledSource) {}
           }
 
           void iosLogInit(void) {

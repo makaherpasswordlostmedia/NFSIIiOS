@@ -17,7 +17,7 @@ on:
         options: ["0", "1", "2", "3"]
       trace:
         description: "Record the last 8192 game function calls and dump them on a crash"
-        default: true
+        default: false
         type: boolean
   push:
     paths: [".github/workflows/build.yml"]
@@ -298,6 +298,15 @@ jobs:
           	fprintf(stderr, "[tmr] startTimer id=%d\n", (int)timerID);""")])
 
           DUMP = r"""/* ---- iOS diagnostics: framebuffer probes and BMP dumps ---- */
+          static GLuint iosColorRenderbuffer(void)
+          {
+          	GLuint rb = 0;
+          	SDL_SysWMinfo i;
+          	SDL_VERSION(&i.version);
+          	if (SDL_GetWindowWMInfo(sdlWin, &i))
+          		rb = i.info.uikit.colorbuffer;
+          	return rb;
+          }
           static int iosProbe(GLuint fb, int w, int h, unsigned *center)
           {
           	GLint prev = 0;
@@ -462,7 +471,7 @@ jobs:
           		static int nerr;
           		GLenum e = glGetError();
           		if (e && nerr++ < 20)
-          			fprintf(stderr, "[gl] glDrawArrays error 0x%x (tris=%u)\n", (unsigned)e, g_trianglesCount);
+          			{ GLint pf = 0, pp = 0, pt = 0, vp[4]; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &pf); glGetIntegerv(GL_CURRENT_PROGRAM, &pp); glGetIntegerv(GL_TEXTURE_BINDING_2D, &pt); glGetIntegerv(GL_VIEWPORT, vp); fprintf(stderr, "[gl] glDrawArrays error 0x%x tris=%u fb=%d fbStatus=0x%x prog=%d(game=%u) boundTex=%d(fbTex=%u) vp=%d,%d,%d,%d\n", (unsigned)e, g_trianglesCount, (int)pf, (unsigned)glCheckFramebufferStatus(GL_FRAMEBUFFER), (int)pp, (unsigned)g_shaderProgram, (int)pt, (unsigned)g_framebufferTexture, vp[0], vp[1], vp[2], vp[3]); }
           	}"""),
               post('glClearColor(r, g, b, a);', r"""
           	if (++g_diag[2] <= 12)
@@ -482,7 +491,7 @@ jobs:
           		w, h, (unsigned)g_framebuffer, (unsigned)g_framebufferTexture, (unsigned)g_framebufferDepth, (int)fixedFramebufferSize,
           		(int)winWidth, (int)winHeight, (int)initialWinWidth, (int)initialWinHeight);"""),
               pre('clearUnusedArea(xOffset, yOffset, visibleWidth, visibleHeight);', SWAP_PRE),
-              ('SDL_GL_SwapWindow(sdlWin);\n\n\tif (needRecreateGl)', SWAP_POST + 'SDL_GL_SwapWindow(sdlWin);\n\tg_diag[15] = 2;\n\t{ extern void iosPumpRunLoop(void); iosPumpRunLoop(); }\n\n\tif (needRecreateGl)'),
+              ('SDL_GL_SwapWindow(sdlWin);\n\n\tif (needRecreateGl)', SWAP_POST + '{ GLint brb = -1; static int np; glGetIntegerv(GL_RENDERBUFFER_BINDING, &brb); if (np++ < 5) fprintf(stderr, "[gl] present: boundRB before fix=%d, SDL colorRB=%u\\n", (int)brb, (unsigned)iosColorRenderbuffer()); }\n\tglBindRenderbuffer(GL_RENDERBUFFER, iosColorRenderbuffer());\n\tSDL_GL_SwapWindow(sdlWin);\n\tg_diag[15] = 2;\n\t{ extern void iosPumpRunLoop(void); iosPumpRunLoop(); }\n\n\tif (needRecreateGl)'),
               pre('grClipWindow(0, 0, 640, 480);\n\n\treturn true;', r"""fprintf(stderr, "[gl] grSstWinOpen done: win=%dx%d dpr=%.2f res=%d refresh=%d colorFmt=%d origin=%d nCol=%d nAux=%d hWnd=0x%x\n",
           		(int)winWidth, (int)winHeight, dpr, (int)screen_resolution, (int)refresh_rate, (int)color_format, (int)origin_location, nColBuffers, nAuxBuffers, (unsigned)hWnd);
           	iosLogViewTree("after grSstWinOpen");
@@ -941,7 +950,7 @@ jobs:
           set -e
           OUT=$GITHUB_WORKSPACE/obj; mkdir -p $OUT
           OPT="${{ inputs.opt || '2' }}"
-          TRACE="${{ (github.event_name != 'workflow_dispatch' || inputs.trace) && '1' || '0' }}"
+          TRACE="${{ (github.event_name == 'workflow_dispatch' && inputs.trace) && '1' || '0' }}"
           TRACEFLAGS=""; [ "$TRACE" = "1" ] && TRACEFLAGS="-finstrument-functions-after-inlining -fno-omit-frame-pointer"
           echo "game code: -O$OPT, trace=$TRACE"
           # safety net from the BStone workflow: no strd/ldrd/ldm on possibly unaligned addresses
